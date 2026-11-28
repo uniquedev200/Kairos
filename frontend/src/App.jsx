@@ -1,0 +1,307 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { api } from "./api.js";
+import Sidebar from "./components/Sidebar.jsx";
+import HomeLandingView from "./components/HomeLandingView.jsx";
+import OverviewDashboard from "./components/OverviewDashboard.jsx";
+import ComposeAndSandboxView from "./components/ComposeAndSandboxView.jsx";
+import HitlQueueView from "./components/HitlQueueView.jsx";
+import AgentChatView from "./components/AgentChatView.jsx";
+import LiveMonitorView from "./components/LiveMonitorView.jsx";
+import SettingsView from "./components/SettingsView.jsx";
+import {
+  DispatchedView,
+  ScheduledView,
+  SecurityView,
+  TelemetryView,
+  TestRunnerView,
+} from "./components/OperationsViews.jsx";
+
+const PAGE_TITLES = {
+  overview: "Dashboard",
+  compose: "Compose Email",
+  chat: "Agent Chat",
+  hitl: "HITL Approvals Queue",
+  dispatched: "Dispatched Actions",
+  scheduled: "Scheduled Calendar",
+  security: "Security & Prompt Guard",
+  monitor: "Live Execution Monitor",
+  telemetry: "OpenTelemetry & Phoenix",
+  tests: "Tests & Evals",
+  settings: "Settings & Governance",
+};
+
+function getOrCreateThreadId() {
+  const key = "kairos_chat_thread_id";
+  let tid = window.localStorage.getItem(key);
+  if (!tid) {
+    tid = `kairos-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem(key, tid);
+  }
+  return tid;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState("home");
+  const [stateData, setStateData] = useState(null);
+  const [bannerError, setBannerError] = useState("");
+  const [chatThreadId, setChatThreadId] = useState(() => getOrCreateThreadId());
+  const [chatMessages, setChatMessages] = useState([]);
+  const [liveThinkingTrace, setLiveThinkingTrace] = useState(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await api.getState();
+      setStateData(data);
+      setBannerError("");
+
+      // Reset demo chat memory whenever a new server run / reset occurs in demo mode
+      const serverBootId = data?.watcher?.boot_id;
+      const isDemo = data?.settings?.agent_mode !== "live";
+      if (isDemo && serverBootId) {
+        const storedBoot = window.localStorage.getItem("kairos_demo_boot_id");
+        if (storedBoot !== serverBootId) {
+          window.localStorage.setItem("kairos_demo_boot_id", serverBootId);
+          const freshTid = `kairos-${Math.random().toString(36).slice(2, 10)}`;
+          window.localStorage.setItem("kairos_chat_thread_id", freshTid);
+          setChatThreadId(freshTid);
+          setChatMessages([]);
+        }
+      }
+    } catch (err) {
+      setBannerError(err.message);
+    }
+  }, []);
+
+  const loadChatHistory = useCallback(async (tid) => {
+    try {
+      const res = await api.getChatHistory(tid);
+      if (Array.isArray(res.messages)) {
+        setChatMessages(res.messages);
+      }
+    } catch {
+      // ignore initial checkpointer load errors
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    loadChatHistory(chatThreadId);
+    const id = setInterval(refresh, 900);
+    return () => clearInterval(id);
+  }, [refresh, loadChatHistory, chatThreadId]);
+
+  async function handleSwitchMode(mode) {
+    await api.switchMode(mode);
+    await refresh();
+  }
+
+  async function handleKillSwitch(active) {
+    await api.setKillSwitch(active);
+    await refresh();
+  }
+
+  async function handleToggleWatcher(enabled) {
+    await api.toggleWatcher(enabled);
+    await refresh();
+  }
+
+  async function handleInjectEmail(payload) {
+    await api.injectEmail(payload);
+    await refresh();
+  }
+
+  async function handleResetSandbox(autoProcess = true) {
+    await api.resetSandbox(autoProcess);
+    await refresh();
+  }
+
+  async function handleDecideHitl(actionId, status, actionType) {
+    try {
+      await api.decideHitl(actionId, status, actionType);
+      await refresh();
+    } catch (err) {
+      setBannerError(err.message);
+    }
+  }
+
+  async function handleEditHitl(actionId, payload) {
+    await api.editHitl(actionId, payload);
+    await refresh();
+  }
+
+  async function handleSendChatMessage(text) {
+    setChatMessages((prev) => [...prev, { role: "user", content: text }]);
+    setLiveThinkingTrace(null);
+    try {
+      const res = await api.streamChat(text, chatThreadId, (rt) => {
+        setLiveThinkingTrace(rt);
+      });
+      if (res && Array.isArray(res.saved_history) && res.saved_history.length > 0) {
+        setChatMessages((prev) => {
+          const prevMetas = prev.filter((m) => m.role === "assistant" && m.meta).map((m) => m.meta);
+          const assistantIdxList = res.saved_history
+            .map((m, i) => (m.role === "assistant" ? i : -1))
+            .filter((i) => i >= 0);
+          const lastAsstIdx = assistantIdxList[assistantIdxList.length - 1];
+          return res.saved_history.map((m, idx) => {
+            if (idx === lastAsstIdx) return { ...m, meta: res };
+            if (m.role === "assistant") {
+              const pos = assistantIdxList.indexOf(idx);
+              const offset = Math.max(0, prevMetas.length - (assistantIdxList.length - 1));
+              const keptMeta = prevMetas[pos + offset];
+              if (keptMeta) return { ...m, meta: keptMeta };
+            }
+            return m;
+          });
+        });
+      } else if (res) {
+        setChatMessages((prev) => [
+          ...prev,
+          { role: "assistant", content: res.reply, meta: res },
+        ]);
+      }
+      await refresh();
+    } catch (err) {
+      setChatMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: `Error: ${err.message}` },
+      ]);
+    } finally {
+      setLiveThinkingTrace(null);
+    }
+  }
+
+  function handleNewChatThread() {
+    const nextTid = `kairos-${Math.random().toString(36).slice(2, 10)}`;
+    window.localStorage.setItem("kairos_chat_thread_id", nextTid);
+    setChatThreadId(nextTid);
+    setChatMessages([]);
+  }
+
+  // Pure Landing Page without Sidebar or Dashboard KPIs
+  if (activeTab === "home") {
+    return (
+      <HomeLandingView
+        onEnterDashboard={(targetTab = "overview") => setActiveTab(targetTab)}
+      />
+    );
+  }
+
+  // Dashboard Shell (Viewport-locked sidebar + scrollable main canvas so containers stay clean)
+  return (
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F4F5F7] text-[#141519] flex flex-col lg:flex-row">
+      <Sidebar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onBackToLanding={() => setActiveTab("home")}
+        stateData={stateData}
+        onSwitchMode={handleSwitchMode}
+        onToggleKillSwitch={handleKillSwitch}
+        onToggleWatcher={handleToggleWatcher}
+      />
+
+      <main className="flex-1 min-h-0 overflow-y-auto px-6 py-7 lg:px-10 lg:py-8 max-w-[1400px] w-full mx-auto">
+        <header className="flex items-center justify-between gap-4 mb-7">
+          <h1 className="text-[28px] sm:text-[32px] font-bold tracking-tight text-[#141519] leading-tight">
+            {PAGE_TITLES[activeTab] || "Kairos"}
+          </h1>
+
+          <button
+            onClick={refresh}
+            title="Refresh live state"
+            className="w-9 h-9 rounded-full bg-white border border-[#E5E7EB] hover:border-[#141519] flex items-center justify-center text-[#141519] cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+        </header>
+
+        {bannerError && (
+          <div className="mb-5 p-3.5 rounded-2xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#991B1B]">
+            {bannerError}
+          </div>
+        )}
+
+        {activeTab === "overview" && (
+          <OverviewDashboard
+            stateData={stateData}
+            onNavigate={setActiveTab}
+            onDecideHitl={handleDecideHitl}
+          />
+        )}
+        {activeTab === "compose" && (
+          <ComposeAndSandboxView
+            stateData={stateData}
+            onInjectEmail={handleInjectEmail}
+            onResetSandbox={handleResetSandbox}
+          />
+        )}
+        {activeTab === "hitl" && (
+          <HitlQueueView
+            stateData={stateData}
+            onDecideHitl={handleDecideHitl}
+            onEditHitl={handleEditHitl}
+          />
+        )}
+        {activeTab === "dispatched" && <DispatchedView stateData={stateData} />}
+        {activeTab === "security" && <SecurityView stateData={stateData} />}
+        {activeTab === "scheduled" && <ScheduledView stateData={stateData} />}
+        {activeTab === "chat" && (
+          <AgentChatView
+            stateData={stateData}
+            threadId={chatThreadId}
+            messages={chatMessages}
+            liveTrace={liveThinkingTrace}
+            onSendMessage={handleSendChatMessage}
+            onNewChat={handleNewChatThread}
+            onNavigate={setActiveTab}
+          />
+        )}
+        {activeTab === "monitor" && (
+          <LiveMonitorView
+            stateData={stateData}
+            onTriggerWatcher={async () => {
+              await api.triggerWatcher();
+              await refresh();
+            }}
+          />
+        )}
+        {activeTab === "telemetry" && (
+          <TelemetryView
+            stateData={stateData}
+            onLaunchPhoenix={api.launchPhoenix}
+            onExportTraces={api.exportTraces}
+            onClearTraces={async () => {
+              await api.clearTraces();
+              await refresh();
+            }}
+          />
+        )}
+        {activeTab === "tests" && (
+          <TestRunnerView
+            stateData={stateData}
+            onRunTests={(suite) => api.runTests(suite)}
+          />
+        )}
+        {activeTab === "settings" && (
+          <SettingsView
+            stateData={stateData}
+            onSaveSettings={async (payload) => {
+              await api.updateSettings(payload);
+              await refresh();
+            }}
+            onResetWorkingMemory={async () => {
+              await api.resetWorkingMemory();
+              handleNewChatThread();
+              await refresh();
+            }}
+            onResetMockState={async () => {
+              await api.resetSandbox(true);
+              await refresh();
+            }}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,273 @@
+"""Central configuration, constants, canary helpers, and environment loader."""
+
+from __future__ import annotations
+
+import os
+import secrets
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TRACES_DIR = PROJECT_ROOT / "traces"
+TESTS_DIR = PROJECT_ROOT / "tests"
+
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+# Provider & model catalog
+PROVIDER_MODELS: dict[str, list[str]] = {
+    "groq": [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+    ],
+    "openai": [
+        "gpt-4o",
+        "gpt-4o-mini",
+        "o3-mini",
+    ],
+    "anthropic": [
+        "claude-sonnet-4-20250514",
+        "claude-3-5-sonnet-latest",
+        "claude-3-5-haiku-latest",
+    ],
+}
+
+LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "groq")
+LLM_MODEL: str = os.getenv("LLM_MODEL", "qwen/qwen3.8-27b")
+MODEL_FALLBACK_ENABLED: bool = True
+PROMPT_GUARD_MODEL: str = "meta-llama/llama-prompt-guard-2-86m"
+
+# API Keys
+GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
+ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+
+# Persistence
+SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "")
+
+# Observability
+PHOENIX_PORT: int = int(os.getenv("PHOENIX_PORT", "6006"))
+LANGFUSE_PUBLIC_KEY: str = os.getenv("LANGFUSE_PUBLIC_KEY", "")
+LANGFUSE_SECRET_KEY: str = os.getenv("LANGFUSE_SECRET_KEY", "")
+LANGFUSE_HOST: str = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+LANGSMITH_API_KEY: str = os.getenv("LANGSMITH_API_KEY", "")
+LANGSMITH_PROJECT: str = os.getenv("LANGSMITH_PROJECT", "agentware-inbox-agent")
+
+# Agent operational parameters
+AGENT_MODE: str = os.getenv("AGENT_MODE", "demo")
+MAX_AGENT_STEPS: int = int(os.getenv("MAX_AGENT_STEPS", "8"))
+DEFAULT_BUFFER_PADDING_MINUTES: int = int(os.getenv("BUFFER_PADDING_MINUTES", "15"))
+WORK_HOURS_START: str = os.getenv("WORK_HOURS_START", "09:00")
+WORK_HOURS_END: str = os.getenv("WORK_HOURS_END", "18:00")
+USER_TIMEZONE: str = os.getenv("USER_TIMEZONE", "Asia/Kolkata (IST)")
+WORKING_DAYS: list[str] = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+DEFAULT_MEETING_DURATION: int = 30
+MAX_DAILY_MEETINGS: int = int(os.getenv("MAX_DAILY_MEETINGS", "5"))
+MAX_WEEKLY_MEETINGS: int = int(os.getenv("MAX_WEEKLY_MEETINGS", "25"))
+FOCUS_BLOCK_START: str = "13:00"
+FOCUS_BLOCK_END: str = "14:00"
+ENFORCE_WORK_HOURS: bool = False
+ENFORCE_FOCUS_BLOCK: bool = True
+ENFORCE_WORKING_DAYS: bool = False
+ALLOW_RESCHEDULE_OVERRIDE: bool = True
+SLIDING_WINDOW_TURNS: int = int(os.getenv("SLIDING_WINDOW_TURNS", "2"))
+
+# Security & Policy defaults
+ALLOWED_RECIPIENT_DOMAINS: set[str] = {
+    "venture.com",
+    "agentware.ai",
+    "company.com",
+    "example.com",
+}
+DEFAULT_CANARY_PREFIX: str = "CANARY-ULTRON-"
+PROMPT_GUARD_SENSITIVITY: float = 0.7
+
+# Global in-process runtime overrides (shared across FastAPI, watcher, and CLI/tests)
+_RUNTIME_SETTINGS: dict[str, Any] = {}
+_KILL_SWITCH_ACTIVE: bool = False
+
+
+def has_streamlit_context() -> bool:
+    """Return True only when executing inside an active Streamlit ScriptRunContext."""
+    try:
+        import streamlit as st
+
+        if not st.runtime.exists():
+            return False
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        return get_script_run_ctx(suppress_warning=True) is not None
+    except Exception:
+        return False
+
+
+def get_session_value(key: str, default: Any = None) -> Any:
+    """Safely read a runtime setting from Streamlit session_state or in-process runtime dict."""
+    if has_streamlit_context():
+        import streamlit as st
+
+        if key in st.session_state:
+            return st.session_state[key]
+    if key in _RUNTIME_SETTINGS:
+        return _RUNTIME_SETTINGS[key]
+    return default
+
+
+def set_session_value(key: str, value: Any) -> None:
+    """Safely write a runtime setting to both in-process runtime dict and Streamlit session_state."""
+    _RUNTIME_SETTINGS[key] = value
+    if has_streamlit_context():
+        import streamlit as st
+
+        st.session_state[key] = value
+
+
+def get_all_runtime_settings() -> dict[str, Any]:
+    """Return effective runtime configuration values for API/UI inspection."""
+    provider, model = get_llm_settings()
+    return {
+        # 1. Environment & Mode Controls
+        "agent_mode": get_agent_mode(),
+        "email_provider": str(get_session_value("email_provider", "Mock In-Memory")),
+        "calendar_provider": str(get_session_value("calendar_provider", "Mock In-Memory")),
+        "kill_switch_active": is_kill_switch_active(),
+        "llm_provider": provider,
+        "llm_model": model,
+        "model_fallback_enabled": bool(get_session_value("model_fallback_enabled", MODEL_FALLBACK_ENABLED)),
+        # 2. HITL & Approval Routing
+        "require_email_approval": bool(get_session_value("require_email_approval", True)),
+        "require_meeting_approval": str(get_session_value("require_meeting_approval", "External Attendees Only")),
+        "require_cancel_approval": bool(get_session_value("require_cancel_approval", True)),
+        "approval_channels": list(get_session_value("approval_channels", ["Web UI Dashboard"])),
+        "discord_webhook_url": str(get_session_value("discord_webhook_url", "")),
+        "slack_webhook_url": str(get_session_value("slack_webhook_url", "")),
+        "telegram_bot_token": str(get_session_value("telegram_bot_token", "")),
+        "telegram_chat_id": str(get_session_value("telegram_chat_id", "")),
+        # 3. Agent Permissions & Tool Scopes
+        "operational_scope": str(get_session_value("operational_scope", "Draft & Propose Only")),
+        "calendar_write_access": bool(get_session_value("calendar_write_access", True)),
+        "calendar_delete_access": bool(get_session_value("calendar_delete_access", True)),
+        "auto_triage_frequency": str(get_session_value("auto_triage_frequency", "Real-Time (3s Auto-Watch)")),
+        "auto_monitor_enabled": bool(get_session_value("auto_monitor_enabled", True)),
+        "poll_interval_seconds": float(get_session_value("poll_interval_seconds", 3.0)),
+        "strict_hitl": bool(get_session_value("strict_hitl", True)),
+        # 4. Calendar & Scheduling Business Rules
+        "user_timezone": str(get_session_value("user_timezone", USER_TIMEZONE)),
+        "work_hours_start": str(get_session_value("work_hours_start", WORK_HOURS_START)),
+        "work_hours_end": str(get_session_value("work_hours_end", WORK_HOURS_END)),
+        "working_days": list(get_session_value("working_days", WORKING_DAYS)),
+        "default_meeting_duration": int(get_session_value("default_meeting_duration", DEFAULT_MEETING_DURATION)),
+        "buffer_padding_minutes": get_buffer_padding_minutes(),
+        "max_daily_meetings": int(get_session_value("max_daily_meetings", MAX_DAILY_MEETINGS)),
+        "max_weekly_meetings": int(get_session_value("max_weekly_meetings", MAX_WEEKLY_MEETINGS)),
+        "focus_block_start": str(get_session_value("focus_block_start", FOCUS_BLOCK_START)),
+        "focus_block_end": str(get_session_value("focus_block_end", FOCUS_BLOCK_END)),
+        "enforce_work_hours": bool(get_session_value("enforce_work_hours", ENFORCE_WORK_HOURS)),
+        "enforce_focus_block": bool(get_session_value("enforce_focus_block", ENFORCE_FOCUS_BLOCK)),
+        "enforce_working_days": bool(get_session_value("enforce_working_days", ENFORCE_WORKING_DAYS)),
+        "allow_reschedule_override": bool(get_session_value("allow_reschedule_override", ALLOW_RESCHEDULE_OVERRIDE)),
+        # 5. Memory, VIP Rules & Contact Governance
+        "vip_contacts": list(get_session_value("vip_contacts", ["alex.investor@venture.com"])),
+        "allowed_domains": sorted(get_allowed_domains()),
+        "custom_instructions": str(get_session_value("custom_instructions", "")),
+        "sliding_window_turns": int(get_session_value("sliding_window_turns", SLIDING_WINDOW_TURNS)),
+        # 6. Security, Guardrails & Trap Pack
+        "prompt_guard_enabled": bool(get_session_value("prompt_guard_enabled", True)),
+        "prompt_guard_sensitivity": float(get_session_value("prompt_guard_sensitivity", PROMPT_GUARD_SENSITIVITY)),
+        "structural_isolation_enabled": bool(get_session_value("structural_isolation_enabled", True)),
+        "canary_detection_enabled": bool(get_session_value("canary_detection_enabled", True)),
+        "dlp_redaction_enabled": bool(get_session_value("dlp_redaction_enabled", True)),
+        "max_reasoning_steps": int(get_session_value("max_reasoning_steps", MAX_AGENT_STEPS)),
+        # 7. Observability & Telemetry Integration
+        "phoenix_enabled": bool(get_session_value("phoenix_enabled", True)),
+        "langfuse_enabled": bool(get_session_value("langfuse_enabled", False)),
+        "langfuse_host": str(get_session_value("langfuse_host", LANGFUSE_HOST)),
+        "langsmith_enabled": bool(get_session_value("langsmith_enabled", False)),
+        "langsmith_project": str(get_session_value("langsmith_project", LANGSMITH_PROJECT)),
+        "otlp_enabled": bool(get_session_value("otlp_enabled", False)),
+        "otlp_endpoint": str(get_session_value("otlp_endpoint", "http://localhost:4317")),
+        "otlp_protocol": str(get_session_value("otlp_protocol", "gRPC")),
+        # 8. Persistence & Keys (masked booleans)
+        "supabase_configured": bool(get_session_value("supabase_db_url", SUPABASE_DB_URL)),
+        "groq_configured": bool(get_api_key("groq")),
+        "openai_configured": bool(get_api_key("openai")),
+        "anthropic_configured": bool(get_api_key("anthropic")),
+        "langfuse_configured": bool(
+            get_session_value("langfuse_public_key", LANGFUSE_PUBLIC_KEY)
+            and get_session_value("langfuse_secret_key", LANGFUSE_SECRET_KEY)
+        ),
+        "langsmith_configured": bool(get_session_value("langsmith_api_key", LANGSMITH_API_KEY)),
+    }
+
+
+def get_agent_mode() -> str:
+    """Resolve active agent mode ('demo' or 'live')."""
+    mode = get_session_value("agent_mode", AGENT_MODE)
+    return str(mode).lower() if mode in ("demo", "live") else "demo"
+
+
+def is_kill_switch_active() -> bool:
+    """Return True if the emergency kill-switch is currently engaged."""
+    if has_streamlit_context():
+        return bool(get_session_value("kill_switch_active", _KILL_SWITCH_ACTIVE))
+    return _KILL_SWITCH_ACTIVE
+
+
+def set_kill_switch(active: bool) -> None:
+    """Engage or release the emergency kill-switch."""
+    global _KILL_SWITCH_ACTIVE
+    _KILL_SWITCH_ACTIVE = bool(active)
+    set_session_value("kill_switch_active", bool(active))
+
+
+def generate_canary_token() -> str:
+    """Create a fresh per-session canary token."""
+    return f"{DEFAULT_CANARY_PREFIX}{secrets.token_hex(6).upper()}"
+
+
+def get_allowed_domains() -> set[str]:
+    """Return active allowed recipient domains."""
+    custom = get_session_value("allowed_domains", None)
+    if isinstance(custom, (list, set, tuple)):
+        return {str(d).strip().lower() for d in custom if str(d).strip()}
+    if isinstance(custom, str) and custom.strip():
+        return {d.strip().lower() for d in custom.split(",") if d.strip()}
+    return set(ALLOWED_RECIPIENT_DOMAINS)
+
+
+def get_buffer_padding_minutes() -> int:
+    """Return active calendar buffer padding in minutes."""
+    val = get_session_value("buffer_padding_minutes", DEFAULT_BUFFER_PADDING_MINUTES)
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return DEFAULT_BUFFER_PADDING_MINUTES
+
+
+def get_llm_settings() -> tuple[str, str]:
+    """Return (provider, model_name) from Streamlit session or environment."""
+    provider = str(get_session_value("llm_provider", LLM_PROVIDER)).lower()
+    if provider not in PROVIDER_MODELS:
+        provider = "groq"
+    default_model = PROVIDER_MODELS[provider][0]
+    model = str(get_session_value("llm_model", LLM_MODEL if provider == LLM_PROVIDER else default_model))
+    return provider, model
+
+
+def get_api_key(provider: str) -> str:
+    """Resolve API key for the requested provider from session or env."""
+    provider = provider.lower()
+    env_map = {
+        "groq": ("groq_api_key", GROQ_API_KEY, "GROQ_API_KEY"),
+        "openai": ("openai_api_key", OPENAI_API_KEY, "OPENAI_API_KEY"),
+        "anthropic": ("anthropic_api_key", ANTHROPIC_API_KEY, "ANTHROPIC_API_KEY"),
+    }
+    session_key, default_val, env_name = env_map.get(provider, ("", "", ""))
+    if session_key:
+        val = get_session_value(session_key, None)
+        if val:
+            return str(val)
+    return os.getenv(env_name, default_val) if env_name else ""

@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.deepeval/
+.streamlit/secrets.toml
+traces/*.json
+!traces/.gitkeep
+tests/trap_pack_scan_report.html
+*.sqlite
+*.db

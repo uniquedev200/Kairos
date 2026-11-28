@@ -1,0 +1,10 @@
+[agent]
+name = "Kairos — Autonomous Inbox & Calendar Agent"
+version = "1.0.0"
+track = "Office & Productivity Agents"
+pitch = "An autonomous, security-hardened inbox and calendar dispatch agent with multi-tier memory, zero-trust prompt isolation, and vendor-neutral OpenTelemetry tracing."
+
+[submission]
+author = "Team Ultron"
+repository = "https://github.com/uniquedev200/Agent-Test"
+license = "Apache-2.0"

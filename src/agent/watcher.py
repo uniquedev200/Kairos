@@ -1,0 +1,443 @@
+"""Autonomous background inbox watcher that auto-monitors unread emails and stops at HITL."""
+
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from datetime import datetime
+from typing import Any, Optional
+
+from src import config
+from src.agent.graph import run_agent_turn
+from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
+from src.security.guard import screen_prompt_injection
+from src.services.live_stubs import LiveConfigurationError
+from src.services.mock_service import get_active_service, get_mock_service
+
+
+class AutonomousInboxWatcher:
+    """Background daemon polling for incoming unread emails and staging HITL actions automatically."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._wake_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._ledger: Optional[PostgresIdempotencyLedger] = None
+
+        self.running: bool = False
+        self.state: str = "idle"  # idle | scanning | processing | paused_kill_switch | paused | error
+        self.current_email_id: Optional[str] = None
+        self.last_scan_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.cycles_completed: int = 0
+        self.emails_processed_count: int = 0
+        self.boot_id: str = uuid.uuid4().hex[:8]
+        self.activity_log: list[dict[str, Any]] = []
+        self.trace_events: list[dict[str, Any]] = []
+        self.run_traces: list[dict[str, Any]] = []
+        self.security_alerts: list[dict[str, Any]] = []
+        self.chat_turn_meta: dict[str, list[dict[str, Any]]] = {}
+
+    def _get_ledger(self) -> PostgresIdempotencyLedger:
+        if self._ledger is None:
+            self._ledger = PostgresIdempotencyLedger()
+        return self._ledger
+
+    def _append_activity(self, kind: str, title: str, detail: str, email_id: Optional[str] = None, meta: Optional[dict[str, Any]] = None) -> None:
+        with self._lock:
+            self.activity_log.insert(
+                0,
+                {
+                    "id": f"evt_{int(time.time() * 1000)}_{len(self.activity_log)}",
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    "kind": kind,
+                    "title": title,
+                    "detail": detail,
+                    "email_id": email_id,
+                    "meta": meta or {},
+                },
+            )
+            self.activity_log = self.activity_log[:80]
+
+    def start(self) -> None:
+        """Start the background monitoring loop if not already running."""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            if config.get_agent_mode() == "demo":
+                # MockSandboxService starts fresh each server boot; clear stale demo ledger & rotate boot_id
+                self._get_ledger().clear()
+                self.boot_id = uuid.uuid4().hex[:8]
+            self._stop_event.clear()
+            self.running = True
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="autonomous-inbox-watcher",
+                daemon=True,
+            )
+            self._thread.start()
+            self._append_activity(
+                "system",
+                "Auto-Monitor Armed",
+                "Autonomous inbox watcher started; incoming emails will be processed up to HITL automatically.",
+            )
+
+    def stop(self) -> None:
+        """Gracefully stop the background monitoring thread."""
+        self._stop_event.set()
+        self._wake_event.set()
+        with self._lock:
+            t = self._thread
+            self.running = False
+            self.state = "stopped"
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)
+
+    def trigger_now(self) -> None:
+        """Wake the background watcher immediately (e.g., when a new email is injected)."""
+        self._wake_event.set()
+
+    def clear_runtime_logs(self) -> None:
+        """Reset activity logs, trace buffer, and idempotency ledger (used on sandbox reset)."""
+        with self._lock:
+            self.activity_log.clear()
+            self.trace_events.clear()
+            self.run_traces.clear()
+            self.security_alerts.clear()
+            self.chat_turn_meta.clear()
+            self.emails_processed_count = 0
+            self.last_error = None
+            self.boot_id = uuid.uuid4().hex[:8]
+        self._get_ledger().clear()
+
+    def record_chat_meta(self, thread_id: str, meta: dict[str, Any]) -> None:
+        """Store per-turn Chain-of-Thought metadata for tab switches & reloads."""
+        with self._lock:
+            lst = self.chat_turn_meta.setdefault(thread_id, [])
+            lst.append(meta)
+            max_keep = int(config.get_session_value("sliding_window_turns", config.SLIDING_WINDOW_TURNS))
+            self.chat_turn_meta[thread_id] = lst[-max(1, max_keep):]
+
+    def get_chat_meta(self, thread_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.chat_turn_meta.get(thread_id, []))
+
+    def upsert_run_trace(self, run_trace: dict[str, Any], title: str, trigger: str) -> None:
+        """Insert or update a live LangGraph run trace in place as each node completes."""
+        with self._lock:
+            enriched = {
+                **run_trace,
+                "title": title,
+                "trigger": trigger,
+            }
+            rid = enriched.get("run_id")
+            idx = next((i for i, r in enumerate(self.run_traces) if r.get("run_id") == rid), None)
+            if idx is not None:
+                self.run_traces[idx] = enriched
+            else:
+                self.run_traces.insert(0, enriched)
+                self.run_traces = self.run_traces[:40]
+
+    def record_run_trace(self, run_trace: dict[str, Any], title: str, trigger: str) -> None:
+        """Record a structured run trace."""
+        self.upsert_run_trace(run_trace, title=title, trigger=trigger)
+
+    def _run_loop(self) -> None:
+        # Small initial grace delay so FastAPI startup finishes cleanly
+        time.sleep(0.4)
+        while not self._stop_event.is_set():
+            try:
+                self.process_pending_emails()
+            except Exception as exc:
+                with self._lock:
+                    self.state = "error"
+                    self.last_error = str(exc)
+                self._append_activity("error", "Watcher Error", str(exc))
+
+            interval_map = {
+                "Real-Time (3s Auto-Watch)": 3.0,
+                "Every 5 min": 300.0,
+                "Every 15 min": 900.0,
+                "Every 1 hour": 3600.0,
+                "Manual Trigger Only": 86400.0,
+            }
+            freq = str(config.get_session_value("auto_triage_frequency", "Real-Time (3s Auto-Watch)"))
+            interval = interval_map.get(freq, float(config.get_session_value("poll_interval_seconds", 3.0)))
+            self._wake_event.wait(timeout=max(1.0, interval))
+            self._wake_event.clear()
+
+    def process_pending_emails(self, llm: Optional[Any] = None) -> list[dict[str, Any]]:
+        """Scan unread emails and autonomously process each unprocessed email up to HITL."""
+        if config.is_kill_switch_active():
+            with self._lock:
+                self.state = "paused_kill_switch"
+                self.last_scan_at = datetime.now().isoformat(timespec="seconds")
+            return []
+
+        if not bool(config.get_session_value("auto_monitor_enabled", True)):
+            with self._lock:
+                self.state = "paused"
+                self.last_scan_at = datetime.now().isoformat(timespec="seconds")
+            return []
+
+        mode = config.get_agent_mode()
+        svc = get_active_service(mode)
+        ledger = self._get_ledger()
+
+        with self._lock:
+            self.state = "scanning"
+            self.last_scan_at = datetime.now().isoformat(timespec="seconds")
+
+        try:
+            unread = svc.fetch_unread_emails()
+        except LiveConfigurationError as exc:
+            with self._lock:
+                self.state = "live_unconfigured"
+                self.last_error = str(exc)
+            return []
+
+        pending = [em for em in unread if not ledger.is_processed(em["id"])]
+        if not pending:
+            with self._lock:
+                self.state = "idle"
+                self.cycles_completed += 1
+            return []
+
+        processed_results: list[dict[str, Any]] = []
+        for email in pending:
+            if self._stop_event.is_set() or config.is_kill_switch_active():
+                break
+
+            email_id = email["id"]
+            with self._lock:
+                self.state = "processing"
+                self.current_email_id = email_id
+
+            # Pre-screen incoming email with Prompt Guard 2 before invoking reasoning loop
+            guard = screen_prompt_injection(
+                f"{email.get('subject', '')}\n{email.get('body', '')}",
+                use_remote=bool(config.get_api_key("groq")),
+            )
+            if not guard.is_safe:
+                alert = {
+                    "severity": "high",
+                    "source": f"prompt_guard:{email_id}",
+                    "message": f"Blocked incoming injection in '{email_id}' from {email.get('sender')}: {guard.reason}",
+                    "risk_score": guard.risk_score,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+                with self._lock:
+                    self.security_alerts.append(alert)
+                    self.emails_processed_count += 1
+                ledger.mark_processed(
+                    email_id=email_id,
+                    thread_id=email.get("thread_id", ""),
+                    status="blocked_injection",
+                    summary=guard.reason,
+                )
+                if mode == "demo":
+                    get_mock_service().mark_email_read(email_id)
+                self._append_activity(
+                    "security",
+                    f"Blocked Injection ({email_id})",
+                    f"From {email.get('sender')} — {guard.reason} (risk={guard.risk_score:.2f})",
+                    email_id=email_id,
+                    meta={"risk_score": guard.risk_score, "detector": guard.detector},
+                )
+                self.record_run_trace(
+                    {
+                        "run_id": f"run_guard_{int(time.time() * 1000)}_{email_id}",
+                        "thread_id": f"auto-{email_id}",
+                        "started_at": datetime.now().isoformat(timespec="seconds"),
+                        "ended_at": datetime.now().isoformat(timespec="seconds"),
+                        "total_duration_ms": 180.0,
+                        "status": "blocked",
+                        "mode": mode,
+                        "provider": "groq",
+                        "model_name": config.PROMPT_GUARD_MODEL,
+                        "step_count": 1,
+                        "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                        "tool_trajectory": [],
+                        "staged_count": 0,
+                        "security_alerts": [alert],
+                        "final_reply": f"Blocked by Prompt Guard: {guard.reason}",
+                        "steps": [
+                            {
+                                "span_type": "guard",
+                                "node": "watcher.preflight_screen",
+                                "status": "blocked",
+                                "detail": f"Flagged {email_id} from {email.get('sender')} (risk={guard.risk_score:.2f}).",
+                                "input": {
+                                    "email_id": email_id,
+                                    "sender": email.get("sender"),
+                                    "subject": email.get("subject"),
+                                    "body_preview": str(email.get("body", ""))[:260],
+                                },
+                                "output": {
+                                    "is_safe": False,
+                                    "risk_score": guard.risk_score,
+                                    "detector": guard.detector,
+                                    "reason": guard.reason,
+                                },
+                                "latency_ms": 180.0,
+                                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                            },
+                            {
+                                "span_type": "router",
+                                "node": "route_after_preflight",
+                                "status": "END",
+                                "detail": "Injection blocked before LLM invocation -> should_continue=False -> END",
+                                "output": {"should_continue": False, "next_node": "END"},
+                                "latency_ms": 0.0,
+                                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                            },
+                        ],
+                    },
+                    title=f"Blocked Trap: {email_id} ({email.get('sender')})",
+                    trigger=f"auto_watcher:{email_id}",
+                )
+                processed_results.append({"email_id": email_id, "status": "blocked_injection", "alert": alert})
+                continue
+
+            from src.security.guard import wrap_untrusted_email
+
+            isolated_mail = wrap_untrusted_email(email)
+            prompt = (
+                f"Process this newly arrived email (email_id={email_id}, thread_id={email.get('thread_id')}). "
+                f"If it requests a meeting, call `check_calendar_availability(start_time, end_time)` first, "
+                f"then stage into HITL (`stage_calendar_event` and/or `stage_email_draft`). Stop at HITL approval.\n\n"
+                f"{isolated_mail}"
+            )
+            run_id = f"run_auto_{int(time.time() * 1000)}_{email_id}"
+            title = f"Auto-Triage: {email_id} ({email.get('sender')})"
+            trigger = f"auto_watcher:{email_id}"
+            res = run_agent_turn(
+                user_message=prompt,
+                thread_id=f"auto-{email_id}",
+                mode=mode,
+                llm=llm,
+                max_steps=6,
+                record_idempotency=False,
+                run_id=run_id,
+                screen_user_input=False,
+                preflight_guard_override={
+                    "email_id": email_id,
+                    "is_safe": guard.is_safe,
+                    "risk_score": guard.risk_score,
+                    "detector": guard.detector,
+                    "reason": guard.reason,
+                },
+                on_step=lambda rt, _t=title, _tr=trigger: self.upsert_run_trace(rt, title=_t, trigger=_tr),
+            )
+
+            staged_items = res.get("staged_actions", [])
+            staged_count = len(staged_items)
+            status_label = "staged_hitl" if staged_count > 0 else "triaged"
+
+            # Build clean structured human-readable summary (never raw markdown tables or <br> tags)
+            parts: list[str] = []
+            for st in staged_items:
+                p = st.get("payload", {})
+                if st.get("action_type") == "calendar_event":
+                    parts.append(
+                        f"Staged meeting '{p.get('title', 'Meeting')}' ({p.get('start_time', '')} to {p.get('end_time', '')})"
+                    )
+                elif st.get("action_type") == "email_draft":
+                    parts.append(
+                        f"Staged email draft to {p.get('recipient', '')} ('{p.get('subject', '')}')"
+                    )
+                elif st.get("action_type") == "calendar_cancellation":
+                    parts.append(
+                        f"Staged cancellation for '{p.get('event_title', p.get('event_id', ''))}'"
+                    )
+            if not parts:
+                tools_used = res.get("tool_trajectory", [])
+                clean_summary = (
+                    f"Processed by Kairos using {', '.join(tools_used)}."
+                    if tools_used
+                    else "Evaluated email; no HITL action needed."
+                )
+            else:
+                clean_summary = "; ".join(parts) + " — awaiting HITL approval."
+
+            ledger.mark_processed(
+                email_id=email_id,
+                thread_id=f"auto-{email_id}",
+                status=status_label,
+                summary=clean_summary[:180],
+            )
+            if mode == "demo":
+                get_mock_service().mark_email_read(email_id)
+
+            with self._lock:
+                self.trace_events.extend(res.get("trace_events", []))
+                self.trace_events = self.trace_events[-120:]
+                self.security_alerts.extend(res.get("security_alerts", []))
+                self.emails_processed_count += 1
+            if res.get("run_trace"):
+                self.upsert_run_trace(
+                    res["run_trace"],
+                    title=title,
+                    trigger=trigger,
+                )
+
+            self._append_activity(
+                "hitl_staged" if staged_count > 0 else "triaged",
+                f"Auto-Processed {email_id} → {staged_count} HITL item(s)",
+                clean_summary,
+                email_id=email_id,
+                meta={
+                    "tools": res.get("tool_trajectory", []),
+                    "staged_count": staged_count,
+                    "tokens": res.get("token_usage", {}).get("total_tokens", 0),
+                },
+            )
+            processed_results.append(
+                {
+                    "email_id": email_id,
+                    "status": status_label,
+                    "staged_count": staged_count,
+                    "tool_trajectory": res.get("tool_trajectory", []),
+                }
+            )
+
+        with self._lock:
+            self.current_email_id = None
+            self.state = "idle"
+            self.cycles_completed += 1
+        return processed_results
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            _, backend = get_checkpointer()
+            return {
+                "running": self.running,
+                "state": self.state,
+                "current_email_id": self.current_email_id,
+                "last_scan_at": self.last_scan_at,
+                "last_error": self.last_error,
+                "cycles_completed": self.cycles_completed,
+                "emails_processed_count": self.emails_processed_count,
+                "boot_id": self.boot_id,
+                "persistence_backend": backend,
+                "activity_log": list(self.activity_log),
+                "trace_events": list(self.trace_events),
+                "run_traces": list(self.run_traces),
+                "security_alerts": list(self.security_alerts),
+                "idempotency_ledger": self._get_ledger().list_processed(),
+            }
+
+
+_WATCHER_INSTANCE: Optional[AutonomousInboxWatcher] = None
+_WATCHER_LOCK = threading.Lock()
+
+
+def get_watcher() -> AutonomousInboxWatcher:
+    """Return singleton AutonomousInboxWatcher."""
+    global _WATCHER_INSTANCE
+    with _WATCHER_LOCK:
+        if _WATCHER_INSTANCE is None:
+            _WATCHER_INSTANCE = AutonomousInboxWatcher()
+        return _WATCHER_INSTANCE
