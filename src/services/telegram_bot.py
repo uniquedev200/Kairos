@@ -149,7 +149,33 @@ class TelegramBotService:
             payload["reply_markup"] = reply_markup
         return self._api("sendMessage", payload)
 
-    def notify_staged_action(self, record: dict[str, Any], mode: Optional[str] = None) -> bool:
+    def _send_async_or_sync(
+        self,
+        text: str,
+        chat_id: str,
+        reply_markup: Optional[dict[str, Any]] = None,
+        non_blocking: bool = False,
+    ) -> bool:
+        def _deliver() -> bool:
+            try:
+                self.send_message(text, chat_id=chat_id, reply_markup=reply_markup)
+                self._last_error = None
+                return True
+            except Exception as exc:
+                self._last_error = str(exc)
+                return False
+
+        if non_blocking:
+            threading.Thread(target=_deliver, name="tg-async-send", daemon=True).start()
+            return True
+        return _deliver()
+
+    def notify_staged_action(
+        self,
+        record: dict[str, Any],
+        mode: Optional[str] = None,
+        non_blocking: bool = False,
+    ) -> bool:
         """Push an inline Approve/Reject HITL card to Telegram for any pending_approval action."""
         if not isinstance(record, dict) or record.get("status") != "pending_approval":
             return False
@@ -160,7 +186,7 @@ class TelegramBotService:
         # Also notify linked cancellation if present
         linked = record.get("linked_cancellation")
         if isinstance(linked, dict) and linked.get("status") == "pending_approval":
-            self.notify_staged_action(linked, mode=mode)
+            self.notify_staged_action(linked, mode=mode, non_blocking=non_blocking)
 
         prof = config.get_telegram_profile()
         if not (prof["enabled"] and prof["configured"]):
@@ -188,13 +214,9 @@ class TelegramBotService:
                 ]
             ]
         }
-        try:
-            self.send_message(msg_text, chat_id=prof["chat_id"], reply_markup=keyboard)
-            self._last_error = None
-            return True
-        except Exception as exc:
-            self._last_error = str(exc)
-            return False
+        return self._send_async_or_sync(
+            msg_text, chat_id=prof["chat_id"], reply_markup=keyboard, non_blocking=non_blocking
+        )
 
     def send_agent_notification(
         self,
@@ -203,6 +225,7 @@ class TelegramBotService:
         priority: str = "normal",
         category: str = "doc_briefing",
         source_email_id: Optional[str] = None,
+        non_blocking: bool = False,
     ) -> bool:
         """Send an informational / document-memory briefing alert to Telegram if enabled."""
         prof = config.get_telegram_profile()
@@ -216,13 +239,7 @@ class TelegramBotService:
             f"[{category.replace('_', ' ').title()}] {title}{src_line}\n\n"
             f"{summary[:3000]}"
         )
-        try:
-            self.send_message(msg_text, chat_id=prof["chat_id"])
-            self._last_error = None
-            return True
-        except Exception as exc:
-            self._last_error = str(exc)
-            return False
+        return self._send_async_or_sync(msg_text, chat_id=prof["chat_id"], non_blocking=non_blocking)
 
     def verify_and_send_test(self) -> dict[str, Any]:
         """Verify bot token with getMe and send a greeting to the configured user chat."""

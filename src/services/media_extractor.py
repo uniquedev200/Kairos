@@ -131,6 +131,25 @@ def _prepare_png_bytes(data: bytes) -> tuple[bytes, str]:
 def _extract_image_content(data: bytes, filename: str, use_remote: bool = True) -> tuple[str, str]:
     png_bytes, mime = _prepare_png_bytes(data)
 
+    # 1. Deterministic non-AI OCR first via local tesseract (~0.2-0.6s, 0 API tokens)
+    ocr_text = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+            tmp.write(png_bytes)
+            tmp.flush()
+            proc = subprocess.run(
+                ["tesseract", tmp.name, "stdout", "--psm", "6"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            ocr_text = (proc.stdout or "").strip()
+            if proc.returncode == 0 and len(ocr_text) >= 20:
+                return ocr_text, "tesseract_ocr"
+    except Exception:
+        pass
+
+    # 2. Fall back to Vision AI ONLY when deterministic OCR yields < 20 chars (charts, scans, photos)
     if use_remote and not config._running_under_pytest():
         api_key = config.get_api_key("groq")
         if api_key:
@@ -173,22 +192,8 @@ def _extract_image_content(data: bytes, filename: str, use_remote: bool = True) 
             except Exception:
                 pass
 
-    # Local OCR fallback via tesseract
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
-            tmp.write(png_bytes)
-            tmp.flush()
-            proc = subprocess.run(
-                ["tesseract", tmp.name, "stdout", "--psm", "6"],
-                capture_output=True,
-                text=True,
-                timeout=8,
-            )
-            txt = (proc.stdout or "").strip()
-            if proc.returncode == 0 and txt:
-                return txt, "tesseract_ocr"
-    except Exception:
-        pass
+    if ocr_text:
+        return ocr_text, "tesseract_ocr"
     return "", "image_unreadable"
 
 
@@ -275,17 +280,30 @@ def extract_attachment_content(
     }
 
 
+def _sanitize_file_tag_body(text: str) -> str:
+    """Strip zero-width obfuscation chars and neutralize closing isolation XML tags."""
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", text or "")
+    cleaned = re.sub(r"(?i)</\s*untrusted_file_content\s*>", "[ESCAPED_FILE_TAG]", cleaned)
+    cleaned = re.sub(r"(?i)</\s*untrusted_email_body\s*>", "[ESCAPED_EMAIL_TAG]", cleaned)
+    return cleaned.strip()
+
+
 def format_attachments_for_prompt(attachments: Optional[list[dict[str, Any]]]) -> str:
-    """Format extracted attachment blocks safely for structural wrapping inside <untrusted_email_body>."""
+    """Format extracted attachment blocks inside <untrusted_file_content> tags for structural isolation."""
     if not attachments:
         return ""
     blocks: list[str] = []
     for att in attachments:
-        fname = str(att.get("filename") or "attachment")
-        kind = str(att.get("kind") or att.get("mime_type") or "document")
-        txt = str(att.get("extracted_text") or "").strip()
+        fname = str(att.get("filename") or "attachment").replace('"', "'")
+        kind = str(att.get("kind") or att.get("mime_type") or "document").replace('"', "'")
+        extractor = str(att.get("extractor") or "pre_translator").replace('"', "'")
+        safety_status = str(att.get("safety_status") or "screened").replace('"', "'")
+        altered_attr = ' safety_altered="true"' if att.get("safety_altered") else ""
+        txt = _sanitize_file_tag_body(str(att.get("extracted_text") or ""))
         if txt:
             blocks.append(
-                f'<untrusted_attachment filename="{fname}" kind="{kind}">\n{txt}\n</untrusted_attachment>'
+                f'<untrusted_file_content filename="{fname}" kind="{kind}" '
+                f'extractor="{extractor}" safety_status="{safety_status}"{altered_attr}>\n'
+                f"{txt}\n</untrusted_file_content>"
             )
     return "\n\n".join(blocks)

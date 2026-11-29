@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from contextvars import ContextVar
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -583,6 +584,12 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
 
 _SANDBOX_INSTANCE: Optional[MockSandboxService] = None
 _SANDBOX_LOCK = threading.Lock()
+_ACTIVE_SERVICE_MODE: ContextVar[Optional[str]] = ContextVar("active_service_mode", default=None)
+
+
+def set_active_service_mode(mode: Optional[str]) -> None:
+    """Bind service mode ('demo' or 'live') for the current execution context."""
+    _ACTIVE_SERVICE_MODE.set(mode.lower() if mode else None)
 
 
 def get_mock_service() -> MockSandboxService:
@@ -603,7 +610,7 @@ def get_mock_service() -> MockSandboxService:
 
 def get_active_service(mode: Optional[str] = None):
     """Resolve active Email & Calendar backend based on mode ('demo' or 'live')."""
-    resolved_mode = (mode or config.get_agent_mode()).lower()
+    resolved_mode = (mode or _ACTIVE_SERVICE_MODE.get() or config.get_agent_mode()).lower()
     if resolved_mode == "live":
         from src.services.live_stubs import LiveServiceBundle
 

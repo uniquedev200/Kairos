@@ -60,7 +60,13 @@ from src.monitoring.otel import get_tracer
 from src.security.dlp import contains_canary_leak, mask_pii
 from src.security.guard import screen_prompt_injection
 from src.services.media_extractor import detect_email_urgency
-from src.tools.office_tools import set_active_canary, set_active_urgency
+from src.tools.office_tools import (
+    add_active_known_recipients,
+    extract_emails_from_obj,
+    set_active_canary,
+    set_active_known_recipients,
+    set_active_urgency,
+)
 from src.tools.registry import bind_tools_to_llm, get_tool_map
 
 _LLM_CACHE_LOCK = threading.Lock()
@@ -318,18 +324,40 @@ def _compact_stale_tool_message(msg: ToolMessage) -> ToolMessage:
     return msg
 
 
+_INLINE_FILE_RE = re.compile(
+    r"<untrusted_(?:file_content|attachment)\b[^>]*>.*?</untrusted_(?:file_content|attachment)>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _compact_human_after_mutation(msg: HumanMessage) -> HumanMessage:
+    """Strip heavy inline file payloads on Turn 2+ once a mutating tool already staged/notified."""
+    txt = str(msg.content or "")
+    if "<untrusted_file_content" not in txt and "<untrusted_attachment" not in txt:
+        return msg
+    compacted = _INLINE_FILE_RE.sub("[Inline file content reviewed & staged]", txt)
+    if len(compacted) >= len(txt):
+        return msg
+    return HumanMessage(content=compacted, id=getattr(msg, "id", None))
+
+
 def _compact_active_turn_messages(active_turn: list[AnyMessage]) -> list[AnyMessage]:
-    """Keep the latest tool round verbatim while compacting older oversized read-only ToolMessages."""
+    """Keep the latest tool round verbatim while compacting older read-only ToolMessages & reviewed attachments."""
     last_tc_idx = -1
+    has_mutated = False
     for i, m in enumerate(active_turn):
         if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
             last_tc_idx = i
-    if last_tc_idx <= 0:
+        if isinstance(m, ToolMessage) and getattr(m, "name", None) in MUTATING_TOOLS:
+            has_mutated = True
+    if last_tc_idx <= 0 and not has_mutated:
         return active_turn
 
     out: list[AnyMessage] = []
     for i, m in enumerate(active_turn):
-        if i < last_tc_idx and isinstance(m, ToolMessage):
+        if i == 0 and has_mutated and isinstance(m, HumanMessage):
+            out.append(_compact_human_after_mutation(m))
+        elif i < last_tc_idx and isinstance(m, ToolMessage):
             out.append(_compact_stale_tool_message(m))
         else:
             out.append(m)
@@ -433,6 +461,8 @@ def build_media_trace_step(
                 "mime_type": str(att.get("mime_type") or ""),
                 "kind": str(att.get("kind") or "document"),
                 "extractor": ext_name,
+                "safety_status": str(att.get("safety_status") or "screened"),
+                "safety_altered": bool(att.get("safety_altered", False)),
                 "char_count": len(txt),
                 "preview": txt[:320],
             }
@@ -443,18 +473,25 @@ def build_media_trace_step(
 
     ms = float(latency_ms if latency_ms is not None else email.get("_hydration_latency_ms") or 0.0)
     hydrated = bool(email.get("attachments_hydrated") or any(a.get("extracted_text") for a in atts if isinstance(a, dict)))
+    safety_report = email.get("_attachment_safety") or {}
+    safety_status = str(safety_report.get("status") or (
+        "blocked_injection" if any(f["safety_status"] == "blocked_injection" for f in files_summary)
+        else "altered_nsfw" if any(f["safety_altered"] for f in files_summary)
+        else "clean"
+    ))
     desc = ", ".join(
-        f"{f['filename']} ({f['extractor']}, {f['char_count']} chars)" for f in files_summary
+        f"{f['filename']} ({f['extractor']}, {f['char_count']} chars, {f['safety_status']})"
+        for f in files_summary
     )
     return {
         "span_type": "media",
         "node": "media_reader",
         "status": (
-            f"read ({len(files_summary)} file{'s' if len(files_summary) != 1 else ''})"
+            f"{safety_status} ({len(files_summary)} file{'s' if len(files_summary) != 1 else ''})"
             if hydrated
             else f"detected ({len(files_summary)} file{'s' if len(files_summary) != 1 else ''})"
         ),
-        "detail": f"Extracted {len(files_summary)} attachment(s): {desc}",
+        "detail": f"Pre-AI translated & screened {len(files_summary)} file(s): {desc}",
         "input": {
             "email_id": email.get("id", ""),
             "attachments": [
@@ -465,6 +502,8 @@ def build_media_trace_step(
         "output": {
             "count": len(files_summary),
             "hydrated": hydrated,
+            "safety_status": safety_status,
+            "altered_files": safety_report.get("altered_files", []),
             "extractors": extractors,
             "total_chars": total_chars,
             "files": files_summary,
@@ -482,6 +521,7 @@ def build_agent_graph(
     preflight_guard_override: Optional[dict[str, Any]] = None,
     enforce_tool_grounding: Optional[bool] = None,
     include_fetch_unread: bool = True,
+    include_email_read_tools: bool = True,
 ):
     """Build and compile the hardened LangGraph Inbox & Calendar Dispatcher."""
     tracer = get_tracer()
@@ -773,6 +813,7 @@ def build_agent_graph(
                 meta = retrieve_email_context_with_meta(rag_query, k=3)
                 if meta.get("hits_count", 0) > 0:
                     rag_ctx_out = str(meta.get("context") or "")[:1600]
+                    add_active_known_recipients(rag_ctx_out)
             except Exception as exc:
                 rag_error = str(exc)
 
@@ -875,6 +916,7 @@ def build_agent_graph(
                 active_llm,
                 allow_auto_dispatch=allow_auto_dispatch,
                 include_fetch_unread=include_fetch_unread,
+                include_email_read_tools=include_email_read_tools,
             )
 
             sys_prompt = build_system_prompt(canary_token=canary, mode=mode)
@@ -1146,7 +1188,15 @@ def build_agent_graph(
                     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
                     if isinstance(output, dict):
-                        if output.get("status") in ("blocked_security", "blocked_kill_switch"):
+                        if name in (
+                            "fetch_unread_emails",
+                            "get_email_details",
+                            "read_email_attachments",
+                            "list_calendar_events",
+                            "check_calendar_availability",
+                        ):
+                            add_active_known_recipients(output)
+                        if output.get("status") in ("blocked_security", "blocked_kill_switch", "ungrounded_recipient"):
                             alerts.append(
                                 {
                                     "severity": "high",
@@ -1184,6 +1234,8 @@ def build_agent_graph(
                                             "timestamp": datetime.now().isoformat(timespec="seconds"),
                                         }
                                     )
+                    elif name == "query_email_history_tool":
+                        add_active_known_recipients(output)
 
                     events.append(
                         {
@@ -1304,6 +1356,7 @@ def run_agent_turn(
     preflight_guard_override: Optional[dict[str, Any]] = None,
     enforce_tool_grounding: Optional[bool] = None,
     include_fetch_unread: bool = True,
+    include_email_read_tools: bool = True,
     current_email: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Execute one full user/triage turn through the LangGraph workflow, streaming live step updates."""
@@ -1317,6 +1370,7 @@ def run_agent_turn(
         preflight_guard_override=preflight_guard_override,
         enforce_tool_grounding=enforce_tool_grounding,
         include_fetch_unread=include_fetch_unread,
+        include_email_read_tools=include_email_read_tools,
     )
 
     resolved_mode = mode or config.get_agent_mode()
@@ -1359,6 +1413,29 @@ def run_agent_turn(
     t_run0 = time.perf_counter()
 
     cur_em = current_email or {}
+    from src.services.mock_service import get_active_service, set_active_service_mode
+
+    set_active_service_mode(resolved_mode)
+    seed_emails: set[str] = set()
+    seed_emails.update(extract_emails_from_obj(user_message))
+    seed_emails.update(extract_emails_from_obj(cur_em))
+    seed_emails.update(extract_emails_from_obj(config.get_owner_email(resolved_mode)))
+    seed_emails.update(extract_emails_from_obj(config.get_session_value("vip_contacts", [])))
+    try:
+        if prev_state and prev_state.values:
+            seed_emails.update(extract_emails_from_obj(prev_state.values.get("messages", [])))
+    except Exception:
+        pass
+    try:
+        ws = get_active_service(resolved_mode)
+        seed_emails.update(extract_emails_from_obj(getattr(ws, "emails", None)))
+        seed_emails.update(extract_emails_from_obj(getattr(ws, "events", None)))
+        seed_emails.update(extract_emails_from_obj(getattr(ws, "_emails_cache", None)))
+        seed_emails.update(extract_emails_from_obj(getattr(ws, "_events_cache", None)))
+    except Exception:
+        pass
+    set_active_known_recipients(seed_emails)
+
     is_urgent_turn = bool(cur_em.get("is_urgent"))
     urg_reason = str(cur_em.get("urgency_reason") or "")
     if not is_urgent_turn:
@@ -1501,6 +1578,8 @@ def run_agent_turn(
             raise
         finally:
             set_active_urgency("normal", "")
+            set_active_known_recipients(None)
+            set_active_service_mode(None)
 
     # Read final checkpointed messages so saved_history reflects RemoveMessage pruning
     try:

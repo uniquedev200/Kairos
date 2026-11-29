@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import re
 from typing import Annotated, Any, Optional
 
 from langchain_core.tools import tool
@@ -10,15 +11,59 @@ from pydantic import Field
 
 from src import config
 from src.security.guard import (
+    screen_and_sanitize_attachments,
     screen_prompt_injection,
     validate_outbound_payload,
     wrap_untrusted_email,
 )
+from src.services.media_extractor import format_attachments_for_prompt
 from src.services.mock_service import get_active_service
+
+_EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
 
 _ACTIVE_CANARY: ContextVar[Optional[str]] = ContextVar("active_canary", default=None)
 _ACTIVE_PRIORITY: ContextVar[str] = ContextVar("active_priority", default="normal")
 _ACTIVE_URGENCY_REASON: ContextVar[str] = ContextVar("active_urgency_reason", default="")
+_ACTIVE_KNOWN_RECIPIENTS: ContextVar[Optional[frozenset[str]]] = ContextVar(
+    "active_known_recipients", default=None
+)
+
+
+def extract_emails_from_obj(obj: Any) -> set[str]:
+    """Recursively harvest verified lowercase email addresses from strings, dicts, or lists."""
+    found: set[str] = set()
+    if obj is None:
+        return found
+    if isinstance(obj, str):
+        for m in _EMAIL_ADDR_RE.findall(obj):
+            found.add(m.strip().lower())
+        return found
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found.update(extract_emails_from_obj(v))
+        return found
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            found.update(extract_emails_from_obj(item))
+    return found
+
+
+def set_active_known_recipients(emails: Optional[set[str] | frozenset[str]]) -> None:
+    """Bind verified recipient addresses for the active turn (None disables grounding check)."""
+    if emails is None:
+        _ACTIVE_KNOWN_RECIPIENTS.set(None)
+    else:
+        _ACTIVE_KNOWN_RECIPIENTS.set(frozenset(str(e).strip().lower() for e in emails if "@" in str(e)))
+
+
+def add_active_known_recipients(obj: Any) -> None:
+    """Merge newly discovered verified emails (e.g. from RAG or read tools) into active grounding set."""
+    cur = _ACTIVE_KNOWN_RECIPIENTS.get()
+    if cur is None:
+        return
+    extra = extract_emails_from_obj(obj)
+    if extra:
+        _ACTIVE_KNOWN_RECIPIENTS.set(cur | extra)
 
 
 def set_active_canary(canary: Optional[str]) -> None:
@@ -132,43 +177,40 @@ def _impl_read_email_attachments(
             "note": "No matching attachments found on this email.",
         }
 
-    combined = "\n".join(str(a.get("extracted_text") or "") for a in atts)
-    guard = screen_prompt_injection(
-        f"{email.get('subject', '')}\n{combined}",
+    att_ok, sanitized_atts, att_report = screen_and_sanitize_attachments(
+        atts,
+        subject=str(email.get("subject") or ""),
         use_remote=bool(config.get_api_key("groq")),
     )
-    if not guard.is_safe:
+    if not att_ok:
+        guard_info = att_report.get("guard_result") or {}
         return {
             "status": "blocked_security",
             "email_id": email_id,
-            "error": f"Attachment blocked by Prompt Guard: {guard.reason}",
-            "security_screening": {
-                "is_safe": False,
-                "risk_score": guard.risk_score,
-                "detector": guard.detector,
-                "reason": guard.reason,
-            },
+            "error": f"Attachment blocked by Prompt Guard: {guard_info.get('reason', 'Unsafe content')}",
+            "security_screening": guard_info,
         }
 
     out_items = []
-    for a in atts:
+    for a in sanitized_atts:
         txt = str(a.get("extracted_text") or "").strip()
-        fname = str(a.get("filename") or "attachment")
-        kind = str(a.get("kind") or a.get("mime_type") or "document")
         out_items.append(
             {
-                "filename": fname,
+                "filename": str(a.get("filename") or "attachment"),
                 "mime_type": a.get("mime_type", ""),
-                "kind": kind,
+                "kind": str(a.get("kind") or a.get("mime_type") or "document"),
                 "extractor": a.get("extractor", "unknown"),
+                "safety_status": a.get("safety_status", "clean"),
+                "safety_altered": bool(a.get("safety_altered", False)),
                 "char_count": len(txt),
-                "isolated_content": f'<untrusted_attachment filename="{fname}" kind="{kind}">\n{txt}\n</untrusted_attachment>',
+                "isolated_content": format_attachments_for_prompt([a]),
             }
         )
     return {
         "status": "ok",
         "email_id": email_id,
         "count": len(out_items),
+        "safety_status": att_report.get("status", "clean"),
         "is_urgent": bool(email.get("is_urgent", False)),
         "urgency_reason": email.get("urgency_reason", ""),
         "attachments": out_items,
@@ -226,6 +268,25 @@ def _impl_stage_calendar_event(
     if not sec["allowed"]:
         return {"status": "blocked_security", "error": sec["reason"]}
 
+    known = _ACTIVE_KNOWN_RECIPIENTS.get()
+    owner_low = (config.get_owner_email() or "").strip().lower()
+    if known is not None:
+        ungrounded = [
+            a
+            for a in (attendees or [])
+            if str(a or "").strip()
+            and str(a).strip().lower() != owner_low
+            and str(a).strip().lower() not in known
+        ]
+        if ungrounded:
+            return {
+                "status": "ungrounded_recipient",
+                "error": (
+                    f"Blocked fabricated/unverified attendee(s) {ungrounded}: address not found in the "
+                    "email, attached files, RAG history, calendar, or user prompt. Never invent addresses."
+                ),
+            }
+
     resolved_prio, urg_reason = _resolve_priority(priority)
     masked_title, masked_desc = sec["masked_texts"]
     svc = get_active_service()
@@ -252,7 +313,7 @@ def _notify_hitl_if_pending(res: Any) -> None:
     try:
         from src.services.telegram_bot import get_telegram_service
 
-        get_telegram_service().notify_staged_action(res)
+        get_telegram_service().notify_staged_action(res, non_blocking=True)
     except Exception:
         pass
 
@@ -279,6 +340,19 @@ def _impl_stage_email_draft(
                 "(set is_self_reminder=True only if the user explicitly asked to email themselves)."
             ),
         }
+    known = _ACTIVE_KNOWN_RECIPIENTS.get()
+    norm_rec = recipient.strip().lower()
+    if known is not None and not is_self_reminder and norm_rec not in known:
+        return {
+            "status": "ungrounded_recipient",
+            "error": (
+                f"Blocked unverified recipient '{recipient}': address not found in the email, attached files, "
+                "RAG history, calendar attendees, or user prompt. Never infer or fabricate addresses; only send "
+                "to a third party if explicitly instructed with a verified email, otherwise reply to the sender "
+                "via `stage_email_draft` or notify the user via `send_agent_notification`."
+            ),
+        }
+
     sec = validate_outbound_payload(
         text_fields=[subject, body],
         recipients=[recipient],
@@ -406,6 +480,7 @@ def _impl_send_agent_notification(
                 priority=resolved_prio,
                 category=category,
                 source_email_id=source_email_id,
+                non_blocking=True,
             )
         except Exception:
             telegram_sent = False

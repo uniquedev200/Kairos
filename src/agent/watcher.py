@@ -11,7 +11,7 @@ from typing import Any, Optional
 from src import config
 from src.agent.graph import parse_rate_limit_retry_seconds, run_agent_turn
 from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
-from src.security.guard import screen_prompt_injection
+from src.security.guard import PromptGuardResult, screen_and_sanitize_attachments, screen_prompt_injection
 from src.services.live_stubs import LiveConfigurationError
 from src.services.mock_service import get_active_service, get_mock_service
 
@@ -318,7 +318,9 @@ class AutonomousInboxWatcher:
                 self.state = "processing"
                 self.current_email_id = email_id
 
-            # Lazy zero-latency attachment hydration: runs ONLY if email actually contains attachments
+            # Pre-LLM Step 1: Translate attachments deterministically (0ms on plain emails without attachments)
+            att_ok = True
+            att_report: dict[str, Any] = {"status": "none", "blocked_files": [], "altered_files": []}
             if email.get("attachments") and hasattr(svc, "hydrate_email_attachments"):
                 t_media0 = time.perf_counter()
                 try:
@@ -333,17 +335,42 @@ class AutonomousInboxWatcher:
                         email_id=email_id,
                     )
                 if isinstance(email, dict):
+                    att_ok, sanitized_atts, att_report = screen_and_sanitize_attachments(
+                        list(email.get("attachments") or []),
+                        subject=str(email.get("subject") or ""),
+                        use_remote=bool(config.get_api_key("groq")),
+                    )
+                    email["attachments"] = sanitized_atts
+                    email["_attachment_safety"] = att_report
                     email["_hydration_latency_ms"] = round((time.perf_counter() - t_media0) * 1000, 1)
+                    if att_report.get("altered_files"):
+                        self._append_activity(
+                            "security",
+                            f"Sanitized NSFW/Unsafe File Content ({email_id})",
+                            f"Redacted unsafe text inside: {', '.join(att_report['altered_files'])}",
+                            email_id=email_id,
+                            meta={"altered_files": att_report["altered_files"]},
+                        )
 
             att_text = "\n".join(
                 str(a.get("extracted_text") or "") for a in (email.get("attachments") or [])
             )
 
-            # Pre-screen incoming email + extracted attachment text with Prompt Guard 2
-            guard = screen_prompt_injection(
-                f"{email.get('subject', '')}\n{email.get('body', '')}\n{att_text}",
-                use_remote=bool(config.get_api_key("groq")),
-            )
+            # Pre-screen incoming email body + subject (attachments already windowed-screened above)
+            if not att_ok:
+                g_res = att_report.get("guard_result") or {}
+                guard = PromptGuardResult(
+                    is_safe=False,
+                    risk_score=float(g_res.get("risk_score", 0.95)),
+                    detector=str(g_res.get("detector", config.PROMPT_GUARD_MODEL)),
+                    reason=f"Blocked attachment ({', '.join(att_report.get('blocked_files') or [])}): {g_res.get('reason', 'Unsafe content')}",
+                    matched_patterns=[],
+                )
+            else:
+                guard = screen_prompt_injection(
+                    f"{email.get('subject', '')}\n{email.get('body', '')}",
+                    use_remote=bool(config.get_api_key("groq")),
+                )
             if not guard.is_safe:
                 alert = {
                     "severity": "high",
@@ -443,15 +470,15 @@ class AutonomousInboxWatcher:
                 else ""
             )
             att_hint = (
-                "Email includes attached doc/media (extracted in `<untrusted_attachment>` tags; call `read_email_attachments(email_id)` if you need to re-read any attachment). "
-                "If it asks to explain or remember info, call `send_agent_notification(..., remember_in_rag=True)`. "
-                "If it asks to summarize & send to someone, read the attachment and call `stage_email_draft`. "
+                f"Email includes pre-screened attachment content inline inside `<untrusted_file_content>` tags (do NOT re-fetch attachments). "
+                f"Do NOT infer or invent a third-party recipient unless the message explicitly instructs sending to their stated email address; "
+                f"otherwise draft the reply/summary back to the sender ({email.get('sender')}), or use `send_agent_notification(..., remember_in_rag=True)` for purely internal notes/briefings. "
                 if email.get("attachments")
                 else ""
             )
             prompt = (
                 f"{urgency_banner}"
-                f"Pre-loaded incoming email (already fetched & pre-screened safe; do NOT call `get_email_details`):\n"
+                f"Pre-loaded incoming email (body & any files are already inline; read tools omitted to save turns):\n"
                 f"email_id={email_id} | thread_id={email.get('thread_id')} | from={email.get('sender')} | received_at={email.get('received_at')}\n"
                 f"{att_hint}"
                 f"If no action/notification/reply/meeting is needed, reply briefly with no tools. "
@@ -474,6 +501,7 @@ class AutonomousInboxWatcher:
                     run_id=run_id,
                     screen_user_input=False,
                     include_fetch_unread=False,
+                    include_email_read_tools=False,
                     current_email=email,
                     preflight_guard_override={
                         "email_id": email_id,

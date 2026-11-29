@@ -24,6 +24,7 @@ from src.tools.office_tools import (
 def get_registered_tools(
     allow_auto_dispatch: bool = False,
     include_fetch_unread: bool = True,
+    include_email_read_tools: bool = True,
 ) -> list[BaseTool]:
     """Return canonical tools bound to the reasoning LLM.
 
@@ -33,10 +34,10 @@ def get_registered_tools(
     tools: list[BaseTool] = []
     if include_fetch_unread:
         tools.append(fetch_unread_emails)
+    if include_email_read_tools:
+        tools.extend([get_email_details, read_email_attachments])
     tools.extend(
         [
-            get_email_details,
-            read_email_attachments,
             check_calendar_availability,
             list_calendar_events,
             stage_calendar_event,
@@ -60,11 +61,13 @@ def bind_tools_to_llm(
     llm: Any,
     allow_auto_dispatch: bool = False,
     include_fetch_unread: bool = True,
+    include_email_read_tools: bool = True,
 ) -> Any:
     """Bind registered tools onto any LangChain chat model supporting tool calling."""
     return llm.bind_tools(
         get_registered_tools(
             allow_auto_dispatch=allow_auto_dispatch,
             include_fetch_unread=include_fetch_unread,
+            include_email_read_tools=include_email_read_tools,
         )
     )

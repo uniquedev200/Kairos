@@ -728,6 +728,7 @@ def test_qwen_only_catalog_and_hallucination_grounding_guard():
     res = run_agent_turn(
         "Send a draft reply to Sarah.",
         thread_id="grounding-test-1",
+        mode="demo",
         llm=_HallucinatingThenActingLLM(),
         checkpointer=MemorySaver(),
         record_idempotency=False,

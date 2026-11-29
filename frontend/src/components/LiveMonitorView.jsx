@@ -62,6 +62,8 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
   const mediaFilesTotal = activeSteps
     .filter((s) => s.span_type === "media")
     .reduce((acc, s) => acc + (s.output?.count || 0), 0);
+  const mediaSafety =
+    activeSteps.find((s) => s.span_type === "media")?.output?.safety_status || "clean";
 
   const filteredLogs = useMemo(() => {
     if (logFilter === "all") return activityLog;
@@ -268,11 +270,19 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                       onClick={() => selectByType("media")}
                       className={`px-4 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
                         mediaStepsCount > 0
-                          ? "bg-[#ECFEFF] border-[#A5F3FC] text-[#0E7490]"
+                          ? mediaSafety === "blocked_injection"
+                            ? "bg-[#FEF2F2] border-[#FECACA] text-[#B91C1C]"
+                            : mediaSafety === "altered_nsfw"
+                            ? "bg-[#FFFBEB] border-[#FDE68A] text-[#B45309]"
+                            : "bg-[#ECFEFF] border-[#A5F3FC] text-[#0E7490]"
                           : "bg-[#F8F9FB] border-[#ECEEF2] text-[#9CA3AF]"
                       }`}
                     >
-                      media_reader ({mediaStepsCount > 0 ? `${mediaFilesTotal} file${mediaFilesTotal === 1 ? "" : "s"}` : "0 files · 0ms"})
+                      media_reader (
+                      {mediaStepsCount > 0
+                        ? `${mediaFilesTotal} file${mediaFilesTotal === 1 ? "" : "s"} · ${mediaSafety}`
+                        : "0 files · 0ms"}
+                      )
                     </button>
                     <ArrowDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
                     <button
