@@ -126,7 +126,7 @@ def _impl_stage_calendar_event(
 
     masked_title, masked_desc = sec["masked_texts"]
     svc = get_active_service()
-    return svc.stage_calendar_event(
+    res = svc.stage_calendar_event(
         title=masked_title,
         start_time=start_time,
         end_time=end_time,
@@ -134,6 +134,22 @@ def _impl_stage_calendar_event(
         description=masked_desc,
         replaces_event_id=replaces_event_id,
     )
+    _notify_hitl_if_pending(res)
+    return res
+
+
+def _notify_hitl_if_pending(res: Any) -> None:
+    """Push newly staged pending_approval actions to enabled external HITL bots (e.g. Telegram)."""
+    if not isinstance(res, dict) or res.get("status") != "pending_approval":
+        return
+    if config._running_under_pytest():
+        return
+    try:
+        from src.services.telegram_bot import get_telegram_service
+
+        get_telegram_service().notify_staged_action(res)
+    except Exception:
+        pass
 
 
 def _impl_stage_email_draft(
@@ -167,12 +183,14 @@ def _impl_stage_email_draft(
 
     masked_subject, masked_body = sec["masked_texts"]
     svc = get_active_service()
-    return svc.stage_email_draft(
+    res = svc.stage_email_draft(
         recipient=recipient,
         subject=masked_subject,
         body=masked_body,
         thread_id=thread_id,
     )
+    _notify_hitl_if_pending(res)
+    return res
 
 
 def _impl_confirm_and_dispatch_action(
@@ -204,7 +222,9 @@ def _impl_cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
     if not sec["allowed"]:
         return {"status": "blocked_security", "error": sec["reason"]}
     svc = get_active_service()
-    return svc.cancel_calendar_event(event_id=event_id, reason=sec["masked_texts"][0])
+    res = svc.cancel_calendar_event(event_id=event_id, reason=sec["masked_texts"][0])
+    _notify_hitl_if_pending(res)
+    return res
 
 
 # --- Canonical Planned Agent Tools ---

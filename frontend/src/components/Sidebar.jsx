@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   TestTube2,
 } from "lucide-react";
+import KairosMascotLogo from "./KairosMascotLogo.jsx";
 
 export default function Sidebar({
   activeTab,
@@ -79,10 +80,7 @@ export default function Sidebar({
         {/* Kairos brand emblem */}
         <div className="flex items-center justify-between px-2 mb-6">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-full bg-gradient-to-br from-[#374151] via-[#1F2937] to-[#111827] shadow-md flex items-center justify-center relative overflow-hidden">
-              <div className="w-full h-[1.5px] bg-white/30 absolute" />
-              <div className="h-full w-[1.5px] bg-white/30 absolute" />
-            </div>
+            <KairosMascotLogo sizeClass="w-9 h-9" />
             <div>
               <div className="text-[15px] font-bold text-[#141519] leading-tight">
                 Kairos

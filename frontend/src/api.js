@@ -93,6 +93,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ limit, email_addresses }),
     }),
+  getMessagingStatus: (verify = false) =>
+    request(`/api/integrations/messaging/status?verify_remote=${verify}`),
+  setupTelegram: (payload) =>
+    request("/api/integrations/telegram/setup", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  testTelegram: () => request("/api/integrations/telegram/test", { method: "POST" }),
+  saveMessagingPreferences: (payload) =>
+    request("/api/integrations/messaging/preferences", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   launchPhoenix: () => request("/api/telemetry/phoenix/launch", { method: "POST" }),
   exportTraces: () => request("/api/telemetry/export", { method: "POST" }),
   clearTraces: () => request("/api/telemetry/clear", { method: "POST" }),

@@ -41,6 +41,7 @@ from src.services.google_oauth import (
     set_live_sync_checkpoint,
 )
 from src.services.mock_service import get_active_service, get_mock_service
+from src.services.telegram_bot import get_telegram_service
 
 FRONTEND_DIST = _PROJECT_ROOT / "frontend" / "dist"
 
@@ -53,9 +54,12 @@ async def lifespan(app: FastAPI):
     init_observability_callbacks()
     watcher = get_watcher()
     watcher.start()
+    tg = get_telegram_service()
+    tg.start()
     try:
         yield
     finally:
+        tg.stop()
         watcher.stop()
 
 
@@ -131,6 +135,11 @@ class SettingsUpdateRequest(BaseModel):
     slack_webhook_url: Optional[str] = None
     telegram_bot_token: Optional[str] = None
     telegram_chat_id: Optional[str] = None
+    telegram_first_name: Optional[str] = None
+    telegram_last_name: Optional[str] = None
+    telegram_enabled: Optional[bool] = None
+    slack_enabled: Optional[bool] = None
+    messaging_onboarding_done: Optional[bool] = None
     # 3. Permissions & Scopes
     operational_scope: Optional[str] = None
     calendar_write_access: Optional[bool] = None
@@ -198,6 +207,23 @@ class RagSyncRequest(BaseModel):
     email_addresses: list[str] = Field(default_factory=list)
 
 
+class TelegramSetupRequest(BaseModel):
+    chat_id: str = Field(..., min_length=1)
+    first_name: str = ""
+    last_name: str = ""
+    bot_token: Optional[str] = None
+    enabled: bool = True
+    verify: bool = False
+
+
+class MessagingPreferencesRequest(BaseModel):
+    telegram_enabled: Optional[bool] = None
+    slack_enabled: Optional[bool] = None
+    slack_webhook_url: Optional[str] = None
+    messaging_onboarding_done: bool = True
+    skipped: bool = False
+
+
 # --- State & Control Endpoints ---
 
 @app.get("/api/health")
@@ -234,6 +260,15 @@ def get_state() -> dict[str, Any]:
         "phoenix_url": f"http://localhost:{config.PHOENIX_PORT}",
         "giskard_report_exists": (config.TESTS_DIR / "trap_pack_scan_report.html").exists(),
         "rag_status": get_rag_status(include_count=False),
+        "messaging": {
+            "telegram": get_telegram_service().get_status(verify_remote=False),
+            "slack": {
+                "enabled": bool(config.get_session_value("slack_enabled", False)),
+                "configured": bool(config.get_session_value("slack_webhook_url", "")),
+                "coming_soon": True,
+            },
+            "onboarding_done": bool(config.get_session_value("messaging_onboarding_done", False)),
+        },
     }
 
 
@@ -483,6 +518,20 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         get_watcher().trigger_now()
     if "supabase_db_url" in data and data["supabase_db_url"]:
         get_checkpointer(db_url=data["supabase_db_url"], force_refresh=True)
+    env_updates: dict[str, str] = {}
+    if data.get("telegram_chat_id"):
+        env_updates["TELEGRAM_CHAT_ID"] = str(data["telegram_chat_id"])
+        env_updates["TELEGRAM_USER_ID"] = str(data["telegram_chat_id"])
+    if data.get("telegram_first_name") is not None:
+        env_updates["TELEGRAM_FIRST_NAME"] = str(data["telegram_first_name"])
+    if data.get("telegram_last_name") is not None:
+        env_updates["TELEGRAM_LAST_NAME"] = str(data["telegram_last_name"])
+    if data.get("telegram_bot_token"):
+        env_updates["TELEGRAM_BOT_TOKEN"] = str(data["telegram_bot_token"])
+    if env_updates:
+        config.upsert_env_vars(env_updates)
+    if data.get("telegram_enabled"):
+        get_telegram_service().start()
     config.save_persistent_settings()
     invalidate_callbacks_cache()
     init_observability_callbacks()
@@ -657,6 +706,94 @@ def rag_sync_endpoint(req: RagSyncRequest) -> dict[str, Any]:
         "skipped_flagged": skipped_flagged,
         "selected_addresses": contacts,
         **status,
+    }
+
+
+@app.get("/api/integrations/messaging/status")
+def get_messaging_status(verify_remote: bool = False) -> dict[str, Any]:
+    """Return status for Telegram & Slack HITL and agent messaging bots."""
+    return {
+        "telegram": get_telegram_service().get_status(verify_remote=verify_remote),
+        "slack": {
+            "enabled": bool(config.get_session_value("slack_enabled", False)),
+            "configured": bool(config.get_session_value("slack_webhook_url", "")),
+            "coming_soon": True,
+        },
+        "onboarding_done": bool(config.get_session_value("messaging_onboarding_done", False)),
+    }
+
+
+@app.post("/api/integrations/telegram/setup")
+def setup_telegram_integration(req: TelegramSetupRequest) -> dict[str, Any]:
+    """Save Telegram ID, First/Last name (and optional token) into .env + persistent settings, and optionally verify."""
+    chat_id = req.chat_id.strip()
+    first_name = req.first_name.strip()
+    last_name = req.last_name.strip()
+
+    config.set_session_value("telegram_chat_id", chat_id)
+    config.set_session_value("telegram_first_name", first_name)
+    config.set_session_value("telegram_last_name", last_name)
+    config.set_session_value("telegram_enabled", bool(req.enabled))
+    config.set_session_value("messaging_onboarding_done", True)
+    if req.bot_token and req.bot_token.strip():
+        config.set_session_value("telegram_bot_token", req.bot_token.strip())
+
+    channels = list(config.get_session_value("approval_channels", ["Web UI Dashboard"]))
+    if req.enabled and "Telegram" not in channels:
+        channels.append("Telegram")
+    elif not req.enabled and "Telegram" in channels:
+        channels = [c for c in channels if c != "Telegram"]
+    config.set_session_value("approval_channels", channels)
+
+    env_updates = {
+        "TELEGRAM_CHAT_ID": chat_id,
+        "TELEGRAM_USER_ID": chat_id,
+        "TELEGRAM_FIRST_NAME": first_name,
+        "TELEGRAM_LAST_NAME": last_name,
+    }
+    if req.bot_token and req.bot_token.strip():
+        env_updates["TELEGRAM_BOT_TOKEN"] = req.bot_token.strip()
+    config.upsert_env_vars(env_updates)
+    config.save_persistent_settings()
+
+    tg = get_telegram_service()
+    if req.enabled:
+        tg.start()
+
+    verify_res = tg.verify_and_send_test() if req.verify else None
+    return {
+        "ok": verify_res["ok"] if verify_res is not None else True,
+        "verify": verify_res,
+        "telegram": tg.get_status(verify_remote=False),
+        "settings": config.get_all_runtime_settings(),
+    }
+
+
+@app.post("/api/integrations/telegram/test")
+def test_telegram_integration() -> dict[str, Any]:
+    """Verify @kairos_email_bot connectivity and send a greeting ping."""
+    res = get_telegram_service().verify_and_send_test()
+    return {**res, "telegram": get_telegram_service().get_status(verify_remote=False)}
+
+
+@app.post("/api/integrations/messaging/preferences")
+def update_messaging_preferences(req: MessagingPreferencesRequest) -> dict[str, Any]:
+    """Save Telegram / Slack HITL & messaging preferences or mark onboarding skipped."""
+    if req.telegram_enabled is not None:
+        config.set_session_value("telegram_enabled", bool(req.telegram_enabled))
+    if req.slack_enabled is not None:
+        config.set_session_value("slack_enabled", bool(req.slack_enabled))
+    if req.slack_webhook_url is not None and req.slack_webhook_url.strip():
+        config.set_session_value("slack_webhook_url", req.slack_webhook_url.strip())
+    config.set_session_value("messaging_onboarding_done", bool(req.messaging_onboarding_done))
+    config.save_persistent_settings()
+    if req.telegram_enabled:
+        get_telegram_service().start()
+    return {
+        "ok": True,
+        "skipped": req.skipped,
+        "messaging": get_messaging_status(),
+        "settings": config.get_all_runtime_settings(),
     }
 
 

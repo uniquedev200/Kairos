@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
+import KairosMascotLogo from "./KairosMascotLogo.jsx";
 import {
   ArchitectureSubPage,
   CapabilitiesSubPage,
@@ -278,10 +279,7 @@ export default function HomeLandingView({ onEnterDashboard }) {
           onClick={() => setSection("home")}
           className="flex items-center gap-3 cursor-pointer"
         >
-          <div className="w-10 h-10 rounded-full bg-gradient-to-br from-[#374151] via-[#1F2937] to-[#111827] shadow-sm flex items-center justify-center relative overflow-hidden">
-            <div className="w-full h-[1.5px] bg-white/30 absolute" />
-            <div className="h-full w-[1.5px] bg-white/30 absolute" />
-          </div>
+          <KairosMascotLogo sizeClass="w-10 h-10" />
           <span className="text-[20px] font-bold tracking-tight text-[#141519]">
             Kairos
           </span>

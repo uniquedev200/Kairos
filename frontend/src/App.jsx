@@ -48,6 +48,8 @@ export default function App() {
   const [bannerError, setBannerError] = useState("");
   const [oauthNotice, setOauthNotice] = useState("");
   const [oauthError, setOauthError] = useState("");
+  const [setupInitialStep, setSetupInitialStep] = useState("mode");
+  const [setupPendingMode, setSetupPendingMode] = useState("demo");
   const [chatThreadId, setChatThreadId] = useState(() => getOrCreateThreadId());
   const [chatMessages, setChatMessages] = useState([]);
   const [liveThinkingTrace, setLiveThinkingTrace] = useState(null);
@@ -107,21 +109,26 @@ export default function App() {
         .then((res) => {
           const email = res?.google_oauth?.email || "";
           setOauthNotice(
-            `Google Workspace connected${email ? ` (${email})` : ""}. Watching new inbox mail from this point forward.`
+            `Google Workspace connected${email ? ` (${email})` : ""}. Next step: optionally connect a Telegram or Slack bot for HITL approvals.`
           );
           setOauthError("");
-          setActiveTab("overview");
+          setSetupPendingMode("live");
+          setSetupInitialStep("messaging");
+          setActiveTab("setup");
           refresh();
         })
         .catch((err) => setOauthError(err.message));
       window.history.replaceState({}, "", "/");
-    } else if (tabParam === "overview" || oauthParam === "connected") {
+    } else if (oauthParam === "connected") {
+      setOauthNotice(
+        `Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}. Next step: optionally connect a Telegram or Slack bot for HITL approvals.`
+      );
+      setSetupPendingMode("live");
+      setSetupInitialStep("messaging");
+      setActiveTab("setup");
+      window.history.replaceState({}, "", "/");
+    } else if (tabParam === "overview") {
       setActiveTab("overview");
-      if (oauthParam === "connected") {
-        setOauthNotice(
-          `Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}. Watching new inbox mail from sync point.`
-        );
-      }
       window.history.replaceState({}, "", "/");
     } else if (setupParam === "live" || oauthErrParam) {
       setActiveTab("setup");
@@ -240,29 +247,37 @@ export default function App() {
   if (activeTab === "home") {
     return (
       <HomeLandingView
-        onEnterDashboard={(targetTab = "setup") => setActiveTab(targetTab)}
+        onEnterDashboard={(targetTab = "setup") => {
+          if (targetTab === "setup") {
+            setSetupInitialStep("mode");
+          }
+          setActiveTab(targetTab);
+        }}
       />
     );
   }
 
-  // Dedicated Pre-Dashboard Mode & OAuth Setup screen
+  // Dedicated Pre-Dashboard Mode, OAuth & HITL Messaging Setup screen
   if (activeTab === "setup") {
     return (
       <SetupModeView
         stateData={stateData}
+        initialStep={setupInitialStep}
+        initialMode={setupPendingMode}
         oauthNotice={oauthNotice}
         oauthError={oauthError}
         onBackToLanding={() => setActiveTab("home")}
         onRefreshState={refresh}
-        onSelectDemo={async () => {
-          await api.switchMode("demo");
+        onPrepareMode={async (mode) => {
+          await api.switchMode(mode);
+          setSetupPendingMode(mode);
           await refresh();
-          setActiveTab("overview");
         }}
-        onEnterLive={async () => {
-          setActiveTab("overview");
-          await api.switchMode("live");
+        onFinishSetup={async (mode, noticeMsg = "") => {
+          await api.switchMode(mode);
           await refresh();
+          if (noticeMsg) setOauthNotice(noticeMsg);
+          setActiveTab("overview");
         }}
       />
     );

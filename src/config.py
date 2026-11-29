@@ -52,6 +52,13 @@ SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "")
 UPSTASH_VECTOR_REST_URL: str = os.getenv("UPSTASH_VECTOR_REST_URL", "")
 UPSTASH_VECTOR_REST_TOKEN: str = os.getenv("UPSTASH_VECTOR_REST_TOKEN", "")
 
+# Messaging Integrations (Telegram & Slack)
+TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", os.getenv("TELEGRAM_USER_ID", ""))
+TELEGRAM_USER_ID: str = os.getenv("TELEGRAM_USER_ID", os.getenv("TELEGRAM_CHAT_ID", ""))
+TELEGRAM_FIRST_NAME: str = os.getenv("TELEGRAM_FIRST_NAME", "")
+TELEGRAM_LAST_NAME: str = os.getenv("TELEGRAM_LAST_NAME", "")
+
 # Observability
 PHOENIX_PORT: int = int(os.getenv("PHOENIX_PORT", "6006"))
 LANGFUSE_PUBLIC_KEY: str = os.getenv("LANGFUSE_PUBLIC_KEY", "")
@@ -214,11 +221,25 @@ def get_all_runtime_settings() -> dict[str, Any]:
         "require_email_approval": bool(get_session_value("require_email_approval", True)),
         "require_meeting_approval": str(get_session_value("require_meeting_approval", "External Attendees Only")),
         "require_cancel_approval": bool(get_session_value("require_cancel_approval", True)),
-        "approval_channels": list(get_session_value("approval_channels", ["Web UI Dashboard"])),
+        "approval_channels": list(
+            get_session_value(
+                "approval_channels",
+                ["Web UI Dashboard", "Telegram"]
+                if (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
+                else ["Web UI Dashboard"],
+            )
+        ),
         "discord_webhook_url": str(get_session_value("discord_webhook_url", "")),
         "slack_webhook_url": str(get_session_value("slack_webhook_url", "")),
-        "telegram_bot_token": str(get_session_value("telegram_bot_token", "")),
-        "telegram_chat_id": str(get_session_value("telegram_chat_id", "")),
+        "telegram_bot_configured": bool(get_telegram_bot_token()),
+        "telegram_chat_id": str(get_session_value("telegram_chat_id", TELEGRAM_CHAT_ID or TELEGRAM_USER_ID)),
+        "telegram_first_name": str(get_session_value("telegram_first_name", TELEGRAM_FIRST_NAME)),
+        "telegram_last_name": str(get_session_value("telegram_last_name", TELEGRAM_LAST_NAME)),
+        "telegram_enabled": bool(
+            get_session_value("telegram_enabled", bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID))
+        ),
+        "slack_enabled": bool(get_session_value("slack_enabled", False)),
+        "messaging_onboarding_done": bool(get_session_value("messaging_onboarding_done", False)),
         # 3. Agent Permissions & Tool Scopes
         "operational_scope": str(get_session_value("operational_scope", "Draft & Propose Only")),
         "calendar_write_access": bool(get_session_value("calendar_write_access", True)),
@@ -350,6 +371,73 @@ def get_llm_settings() -> tuple[str, str]:
     default_model = PROVIDER_MODELS[provider][0]
     model = str(get_session_value("llm_model", LLM_MODEL if provider == LLM_PROVIDER else default_model))
     return provider, model
+
+
+def get_telegram_bot_token() -> str:
+    """Resolve Telegram Bot HTTP API token from session override or environment."""
+    val = get_session_value("telegram_bot_token", None)
+    if val is not None and str(val).strip():
+        return str(val).strip()
+    return str(os.getenv("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN) or "").strip()
+
+
+def get_telegram_profile() -> dict[str, Any]:
+    """Return non-secret Telegram user profile and enabled status."""
+    chat_id = str(
+        get_session_value(
+            "telegram_chat_id",
+            os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID or TELEGRAM_USER_ID),
+        )
+        or ""
+    ).strip()
+    first_name = str(
+        get_session_value("telegram_first_name", os.getenv("TELEGRAM_FIRST_NAME", TELEGRAM_FIRST_NAME))
+        or ""
+    ).strip()
+    last_name = str(
+        get_session_value("telegram_last_name", os.getenv("TELEGRAM_LAST_NAME", TELEGRAM_LAST_NAME))
+        or ""
+    ).strip()
+    channels = list(get_session_value("approval_channels", []))
+    enabled = bool(
+        get_session_value("telegram_enabled", bool(get_telegram_bot_token() and chat_id))
+    ) or ("Telegram" in channels)
+    return {
+        "configured": bool(get_telegram_bot_token() and chat_id),
+        "bot_token_present": bool(get_telegram_bot_token()),
+        "enabled": enabled,
+        "chat_id": chat_id,
+        "first_name": first_name,
+        "last_name": last_name,
+    }
+
+
+def upsert_env_vars(updates: dict[str, str]) -> None:
+    """Safely update key=value pairs in project .env (never in source/public files)."""
+    if _running_under_pytest():
+        return
+    env_path = PROJECT_ROOT / ".env"
+    existing_lines: list[str] = (
+        env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    )
+    remaining = {k: str(v) for k, v in updates.items() if v is not None}
+    out_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        replaced = False
+        if stripped and not stripped.startswith("#") and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k in remaining:
+                out_lines.append(f"{k}={remaining.pop(k)}")
+                replaced = True
+        if not replaced:
+            out_lines.append(line)
+    for k, v in remaining.items():
+        out_lines.append(f"{k}={v}")
+    env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    for k, v in updates.items():
+        if v is not None:
+            os.environ[k] = str(v)
 
 
 def get_api_key(provider: str) -> str:

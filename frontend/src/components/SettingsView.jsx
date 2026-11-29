@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Database, Plus, RefreshCw, RotateCcw, Save, Shield, Trash2 } from "lucide-react";
 import { api } from "../api.js";
+import TelegramSetupGuideCard from "./TelegramSetupGuideCard.jsx";
 
 function ToggleRow({ label, hint, checked, onChange }) {
   return (
@@ -553,9 +554,66 @@ export default function SettingsView({
               type="text"
               value={telegramChatId}
               onChange={(e) => setTelegramChatId(e.target.value)}
-              placeholder="-100..."
+              placeholder="6817651844"
               className="w-full px-3 py-2 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
             />
+          </div>
+        </div>
+
+        {/* Interactive Bot Setup Guide Cards (Telegram & Slack) */}
+        <div className="pt-2 border-t border-[#F1F3F6] space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-bold text-[#141519]">
+                Messaging Bot Setup (Telegram &amp; Slack)
+              </h4>
+              <p className="text-[11px] text-[#6B7280]">
+                Configure or revisit your HITL approval &amp; conversational bot anytime.
+              </p>
+            </div>
+          </div>
+
+          <TelegramSetupGuideCard stateData={stateData} />
+
+          <div className="rounded-[22px] bg-[#F8F9FB] border border-[#ECEEF2] p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <img
+                src="/assets/kairos-slack-cartoon.jpg"
+                alt="Kairos Slack Cartoon"
+                className="w-32 h-20 object-cover rounded-2xl border border-[#141519]/10 bg-white shrink-0"
+              />
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-[#141519]">Slack Workspace Bot</span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#EEF2FF] text-[#3730A3] text-[10px] font-bold">
+                    Logic Coming Soon
+                  </span>
+                </div>
+                <p className="text-[11px] text-[#6B7280]">
+                  Save your preference to receive Block Kit HITL approval cards and slash command chat once Slack App logic is enabled.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const next = !(stateData?.messaging?.slack?.enabled);
+                await api.saveMessagingPreferences({ slack_enabled: next });
+                setNotice(
+                  next
+                    ? "Slack Bot preference enabled (interactive Slack logic coming soon)."
+                    : "Slack Bot preference disabled."
+                );
+                setTimeout(() => setNotice(""), 3000);
+              }}
+              className={`px-4 py-2 rounded-full text-xs font-semibold border cursor-pointer shrink-0 ${
+                stateData?.messaging?.slack?.enabled
+                  ? "bg-[#141519] text-white border-[#141519]"
+                  : "bg-white text-[#141519] border-[#E5E7EB] hover:border-[#141519]"
+              }`}
+            >
+              {stateData?.messaging?.slack?.enabled ? "Slack Enabled ✓" : "Enable Slack Option"}
+            </button>
           </div>
         </div>
       </section>
