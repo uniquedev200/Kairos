@@ -10,8 +10,11 @@ import {
   Mail,
   MessageSquare,
   PlugZap,
+  Plus,
   Sparkles,
+  Star,
   Unlink,
+  X,
 } from "lucide-react";
 import { api } from "../api.js";
 import KairosMascotLogo from "./KairosMascotLogo.jsx";
@@ -160,10 +163,8 @@ export default function SetupModeView({
   onRefreshState,
   onBackToLanding,
 }) {
-  const [step, setStep] = useState(initialStep); // "mode" | "messaging"
+  const [step, setStep] = useState(initialStep); // "mode" | "messaging" | "contacts"
   const [targetMode, setTargetMode] = useState(initialMode);
-  const [selectedBot, setSelectedBot] = useState("telegram"); // "telegram" | "slack" | null
-  const [slackWebhookInput, setSlackWebhookInput] = useState("");
   const [skipping, setSkipping] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [botNotice, setBotNotice] = useState("");
@@ -171,6 +172,13 @@ export default function SetupModeView({
   const [disconnecting, setDisconnecting] = useState(false);
   const [launchingDemo, setLaunchingDemo] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [allowAllDomains, setAllowAllDomains] = useState(true);
+  const [customEmailOrDomainInput, setCustomEmailOrDomainInput] = useState("");
+  const [trustedEmailsOrDomains, setTrustedEmailsOrDomains] = useState([]);
+  const [vipInput, setVipInput] = useState("");
+  const [vipContacts, setVipContacts] = useState(
+    () => stateData?.settings?.vip_contacts || []
+  );
 
   useEffect(() => {
     setStep(initialStep);
@@ -180,11 +188,23 @@ export default function SetupModeView({
     setTargetMode(initialMode);
   }, [initialMode]);
 
+  useEffect(() => {
+    const doms = stateData?.settings?.allowed_domains || ["*"];
+    const hasWildcard = doms.length === 0 || doms.includes("*") || doms.includes("all");
+    setAllowAllDomains(hasWildcard);
+    setTrustedEmailsOrDomains(doms.filter((d) => d !== "*" && d !== "all"));
+    if (Array.isArray(stateData?.settings?.vip_contacts)) {
+      setVipContacts(stateData.settings.vip_contacts);
+    }
+  }, [stateData]);
+
   const oauth = stateData?.google_oauth || {};
   const isConnected = Boolean(oauth.connected);
   const isConfigured = Boolean(oauth.configured);
   const tgStatus = stateData?.messaging?.telegram || {};
-  const slackStatus = stateData?.messaging?.slack || {};
+  const isBotAlreadySetup = Boolean(
+    stateData?.messaging?.onboarding_done || (tgStatus.configured && tgStatus.chat_id)
+  );
 
   async function handleConnectGoogle() {
     setLocalError("");
@@ -220,7 +240,9 @@ export default function SetupModeView({
       <header className="w-full max-w-[1340px] mx-auto flex items-center justify-between gap-4">
         <button
           onClick={() => {
-            if (step === "messaging") {
+            if (step === "contacts") {
+              setStep("messaging");
+            } else if (step === "messaging") {
               setStep("mode");
             } else {
               onBackToLanding();
@@ -238,9 +260,11 @@ export default function SetupModeView({
         </button>
 
         <span className="px-3.5 py-1.5 rounded-full bg-[#F4F5F7] text-xs font-semibold text-[#4B5563]">
-          {step === "messaging"
-            ? `Step 2 of 2 · HITL & Agent Message Bots (${targetMode.toUpperCase()})`
-            : "Step 1 of 2 · Choose Execution Mode"}
+          {step === "contacts"
+            ? `Step 3 of 3 · Trusted Emails & VIPs (${targetMode.toUpperCase()})`
+            : step === "messaging"
+            ? `Step 2 of 3 · Telegram Notifications & HITL (${targetMode.toUpperCase()})`
+            : "Step 1 of 3 · Choose Execution Mode"}
         </span>
       </header>
 
@@ -327,9 +351,13 @@ export default function SetupModeView({
                 onClick={async () => {
                   setLaunchingDemo(true);
                   try {
-                    await onPrepareMode("demo");
-                    setTargetMode("demo");
-                    setStep("messaging");
+                    if (isBotAlreadySetup) {
+                      await onFinishSetup("demo", "");
+                    } else {
+                      await onPrepareMode("demo");
+                      setTargetMode("demo");
+                      setStep("messaging");
+                    }
                   } finally {
                     setLaunchingDemo(false);
                   }
@@ -417,7 +445,13 @@ export default function SetupModeView({
               </div>
             </div>
 
-            <div className="pt-6 flex flex-wrap gap-3">
+            <div className="pt-5 space-y-3">
+              <div className="p-3 rounded-2xl bg-[#EEF2FF]/70 border border-[#C7D2FE] text-[11px] text-[#3730A3] leading-relaxed">
+                <strong>Self-Hosted OAuth Setup Note:</strong> Configure your own Google Cloud OAuth client in{" "}
+                <code>.env</code> (<code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, and{" "}
+                <code>GOOGLE_REDIRECT_URI=http://localhost:8000/api/oauth/google/callback</code>) and add your Gmail address to the OAuth client&apos;s Test Users / allowlist before signing in.
+              </div>
+              <div className="flex flex-wrap gap-3">
               {!isConnected ? (
                 <button
                   type="button"
@@ -450,32 +484,37 @@ export default function SetupModeView({
                   <button
                     type="button"
                     onClick={async () => {
-                      await onPrepareMode("live");
-                      setTargetMode("live");
-                      setStep("messaging");
+                      if (isBotAlreadySetup) {
+                        await onFinishSetup("live", "");
+                      } else {
+                        await onPrepareMode("live");
+                        setTargetMode("live");
+                        setStep("messaging");
+                      }
                     }}
                     className="flex-1 inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-sm font-semibold cursor-pointer transition-colors"
                   >
-                    Continue to HITL Bot Setup <ArrowRight className="w-4 h-4" />
+                    {isBotAlreadySetup ? "Enter Live Dashboard" : "Continue to Notification Setup"}{" "}
+                    <ArrowRight className="w-4 h-4" />
                   </button>
                 </>
               )}
+              </div>
             </div>
           </section>
         </div>
           </>
-        ) : (
+        ) : step === "messaging" ? (
           <div className="space-y-6">
             <div className="max-w-2xl space-y-2">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#ECFDF5] text-xs font-semibold text-[#065F46]">
-                <Bot className="w-3.5 h-3.5" /> Step 2 · HITL &amp; Agent Message Bots ({targetMode.toUpperCase()} Mode)
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E0F2FE] text-xs font-semibold text-[#0369A1]">
+                <Bot className="w-3.5 h-3.5" /> Step 2 · Everyday App Notifications &amp; HITL ({targetMode.toUpperCase()} Mode)
               </span>
               <h1 className="text-[32px] sm:text-[40px] font-extrabold tracking-tight leading-[1.1] text-[#141519]">
-                Connect Telegram or Slack for HITL &amp; Chat.
+                Get Notifications &amp; HITL Approvals in Telegram.
               </h1>
               <p className="text-sm text-[#6B7280] leading-relaxed">
-                Receive instant Approve / Reject buttons and chat with your Kairos Green Slime mascot anywhere.
-                Optional — you can skip now and change preferences anytime in Settings.
+                This lets you receive Agent Notifications, urgent alerts, and Approve / Reject HITL cards right inside Telegram — the app you already use every day — and chat with Kairos from anywhere. Optional; you can skip now and configure anytime in Settings.
               </p>
             </div>
 
@@ -492,176 +531,17 @@ export default function SetupModeView({
               </div>
             )}
 
-            {/* Bot Channel Selection Cards (Telegram & Slack) */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
-              {/* Telegram Option Card */}
-              <section
-                onClick={() => setSelectedBot("telegram")}
-                className={`rounded-[28px] border p-6 flex flex-col justify-between transition-all cursor-pointer shadow-[0_2px_12px_rgba(15,23,42,0.03)] ${
-                  selectedBot === "telegram"
-                    ? "border-[#141519] bg-[#F8FAFC] ring-2 ring-[#141519]/10"
-                    : "border-[#ECEEF2] bg-[#F9FAFB] hover:border-[#9CA3AF]"
-                }`}
-              >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E0F2FE] text-[#0369A1] text-xs font-bold">
-                      <MessageSquare className="w-3.5 h-3.5" /> Telegram Bot (@{tgStatus.bot_username || "Kairos_email_bot"})
-                    </span>
-                    <span
-                      className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                        tgStatus.configured && tgStatus.enabled
-                          ? "bg-[#A7F3D0] text-[#064E3B]"
-                          : "bg-[#FEF3C7] text-[#92400E]"
-                      }`}
-                    >
-                      {tgStatus.configured && tgStatus.enabled ? "Ready · Active" : "Recommended"}
-                    </span>
-                  </div>
+            {/* Single Focused Telegram Guided Setup Card */}
+            <section className="rounded-[28px] border border-[#ECEEF2] bg-white p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+              <TelegramSetupGuideCard
+                stateData={stateData}
+                onSaved={async () => {
+                  if (onRefreshState) await onRefreshState();
+                }}
+              />
+            </section>
 
-                  <div>
-                    <h2 className="text-[21px] font-bold text-[#141519]">
-                      Two-Way Telegram HITL &amp; Agent Chat
-                    </h2>
-                    <p className="text-xs text-[#6B7280] mt-1 leading-relaxed">
-                      Instant ✅ Approve / ❌ Reject buttons on every staged email draft or meeting, plus full Kairos chat via Telegram.
-                    </p>
-                  </div>
-
-                  <div className="bg-[#E0F2FE]/55 rounded-[22px] p-3 border border-[#BAE6FD]">
-                    <img
-                      src="/assets/kairos-telegram-cartoon.jpg"
-                      alt="Kairos Telegram Mascot Cartoon"
-                      className="w-full h-40 object-cover rounded-2xl bg-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-4">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedBot("telegram");
-                    }}
-                    className={`w-full py-3 rounded-full text-xs font-semibold border cursor-pointer transition-colors ${
-                      selectedBot === "telegram"
-                        ? "bg-[#141519] text-white border-[#141519]"
-                        : "bg-white text-[#141519] border-[#E5E7EB]"
-                    }`}
-                  >
-                    {selectedBot === "telegram" ? "Configuring Telegram Below ✓" : "Configure Telegram Bot"}
-                  </button>
-                </div>
-              </section>
-
-              {/* Slack Option Card */}
-              <section
-                onClick={() => setSelectedBot("slack")}
-                className={`rounded-[28px] border p-6 flex flex-col justify-between transition-all cursor-pointer shadow-[0_2px_12px_rgba(15,23,42,0.03)] ${
-                  selectedBot === "slack"
-                    ? "border-[#141519] bg-[#F8FAFC] ring-2 ring-[#141519]/10"
-                    : "border-[#ECEEF2] bg-[#F9FAFB] hover:border-[#9CA3AF]"
-                }`}
-              >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-xs font-bold">
-                      <PlugZap className="w-3.5 h-3.5" /> Slack Workspace Bot
-                    </span>
-                    <span className="px-3 py-1 rounded-full bg-[#F4F5F7] text-[#4B5563] text-[11px] font-bold">
-                      {slackStatus.enabled ? "Preference Saved" : "Coming Soon"}
-                    </span>
-                  </div>
-
-                  <div>
-                    <h2 className="text-[21px] font-bold text-[#141519]">
-                      Slack Block Kit HITL &amp; Channel Bot
-                    </h2>
-                    <p className="text-xs text-[#6B7280] mt-1 leading-relaxed">
-                      Receive interactive Block Kit approval messages and Slack slash commands (full interactive Slack logic will be added next).
-                    </p>
-                  </div>
-
-                  <div className="bg-[#EEF2FF]/65 rounded-[22px] p-3 border border-[#C7D2FE]">
-                    <img
-                      src="/assets/kairos-slack-cartoon.jpg"
-                      alt="Kairos Slack Mascot Cartoon"
-                      className="w-full h-40 object-cover rounded-2xl bg-white"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-4">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedBot("slack");
-                    }}
-                    className={`w-full py-3 rounded-full text-xs font-semibold border cursor-pointer transition-colors ${
-                      selectedBot === "slack"
-                        ? "bg-[#141519] text-white border-[#141519]"
-                        : "bg-white text-[#141519] border-[#E5E7EB]"
-                    }`}
-                  >
-                    {selectedBot === "slack" ? "Slack Options Open Below ✓" : "Select Slack Option"}
-                  </button>
-                </div>
-              </section>
-            </div>
-
-            {/* Selected Bot Guided Setup Area */}
-            {selectedBot === "telegram" && (
-              <section className="rounded-[28px] border border-[#ECEEF2] bg-white p-6 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
-                <TelegramSetupGuideCard
-                  stateData={stateData}
-                  onSaved={async () => {
-                    if (onRefreshState) await onRefreshState();
-                  }}
-                />
-              </section>
-            )}
-
-            {selectedBot === "slack" && (
-              <section className="rounded-[28px] border border-[#ECEEF2] bg-white p-6 space-y-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-[16px] font-bold text-[#141519]">
-                      Save Slack Preference (Logic Coming Soon)
-                    </h3>
-                    <p className="text-xs text-[#6B7280] mt-0.5">
-                      Optionally save a Slack Incoming Webhook URL now and enable Slack so your preference is ready when Slack interactive bot handlers arrive.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-3">
-                  <input
-                    type="password"
-                    value={slackWebhookInput}
-                    onChange={(e) => setSlackWebhookInput(e.target.value)}
-                    placeholder="Optional https://hooks.slack.com/services/..."
-                    className="flex-1 min-w-[240px] px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
-                  />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await api.saveMessagingPreferences({
-                        slack_enabled: true,
-                        ...(slackWebhookInput.trim() ? { slack_webhook_url: slackWebhookInput.trim() } : {}),
-                      });
-                      setBotNotice("Slack bot preference saved! You can adjust it anytime in Settings.");
-                      if (onRefreshState) await onRefreshState();
-                    }}
-                    className="px-5 py-2.5 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-xs font-semibold cursor-pointer"
-                  >
-                    Save Slack Preference
-                  </button>
-                </div>
-              </section>
-            )}
-
-            {/* Footer Skip & Continue Buttons */}
+            {/* Footer Skip & Continue Buttons -> Advance to Step 3 */}
             <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
               <button
                 type="button"
@@ -673,10 +553,10 @@ export default function SetupModeView({
                       messaging_onboarding_done: true,
                       skipped: true,
                     });
-                    await onFinishSetup(
-                      targetMode,
-                      "Skipped bot setup for now — you can always configure Telegram or Slack later in Settings → HITL & Approval Routing."
+                    setBotNotice(
+                      "Skipped Telegram setup for now — you can always configure it later in Settings."
                     );
+                    setStep("contacts");
                   } finally {
                     setSkipping(false);
                   }
@@ -693,7 +573,253 @@ export default function SetupModeView({
                   setFinishing(true);
                   try {
                     await api.saveMessagingPreferences({ messaging_onboarding_done: true });
-                    await onFinishSetup(targetMode, "");
+                    setStep("contacts");
+                  } finally {
+                    setFinishing(false);
+                  }
+                }}
+                className="inline-flex items-center gap-2 px-7 py-3.5 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-sm font-semibold cursor-pointer"
+              >
+                Continue to Trusted Emails &amp; VIPs <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-6">
+            <div className="max-w-2xl space-y-2">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FEF3C7] text-xs font-semibold text-[#92400E]">
+                <Star className="w-3.5 h-3.5" /> Step 3 · Trusted Emails, Domains &amp; VIP Contacts ({targetMode.toUpperCase()} Mode)
+              </span>
+              <h1 className="text-[32px] sm:text-[40px] font-extrabold tracking-tight leading-[1.1] text-[#141519]">
+                Add Trusted Contacts &amp; VIP Priority Senders.
+              </h1>
+              <p className="text-sm text-[#6B7280] leading-relaxed">
+                By default Kairos allows replies to <strong>all domains (*)</strong> while blocking hallucinated addresses. Optionally add VIP senders whose emails receive urgent priority alerts, or restrict outbound emails to specific addresses/domains.
+              </p>
+            </div>
+
+            {(botNotice || localError) && (
+              <div
+                className={`p-4 rounded-2xl border text-xs font-semibold flex items-center gap-2.5 ${
+                  localError
+                    ? "bg-[#FEF2F2] border-[#FECACA] text-[#991B1B]"
+                    : "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+                }`}
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{localError || botNotice}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* VIP Priority Contacts Card */}
+              <section className="rounded-[28px] border border-[#ECEEF2] bg-white p-6 space-y-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div>
+                  <h2 className="text-[17px] font-bold text-[#141519] flex items-center gap-2">
+                    <Star className="w-4 h-4 text-[#F59E0B]" /> VIP Priority Contacts
+                  </h2>
+                  <p className="text-xs text-[#6B7280] mt-1">
+                    Emails from these contacts trigger urgent escalation &amp; priority triage.
+                  </p>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="email"
+                    value={vipInput}
+                    onChange={(e) => setVipInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const cleaned = vipInput.trim().toLowerCase();
+                        if (cleaned && !vipContacts.includes(cleaned)) {
+                          setVipContacts([...vipContacts, cleaned]);
+                          setVipInput("");
+                        }
+                      }
+                    }}
+                    placeholder="ceo@company.com or director@university.edu"
+                    className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cleaned = vipInput.trim().toLowerCase();
+                      if (cleaned && !vipContacts.includes(cleaned)) {
+                        setVipContacts([...vipContacts, cleaned]);
+                        setVipInput("");
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-4 py-2.5 rounded-xl bg-[#141519] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add
+                  </button>
+                </div>
+
+                {vipContacts.length === 0 ? (
+                  <p className="text-xs text-[#9CA3AF]">
+                    No VIP contacts added yet — all senders use normal priority unless marked urgent.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {vipContacts.map((email) => (
+                      <span
+                        key={email}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FEF3C7] text-[#92400E] text-xs font-semibold"
+                      >
+                        {email}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVipContacts(vipContacts.filter((v) => v !== email))
+                          }
+                          className="hover:text-[#141519] cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Allowed Emails / Domains Card */}
+              <section className="rounded-[28px] border border-[#ECEEF2] bg-white p-6 space-y-4 shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-[17px] font-bold text-[#141519] flex items-center gap-2">
+                      <Mail className="w-4 h-4 text-[#2563EB]" /> Allowed Outbound Emails &amp; Domains
+                    </h2>
+                    <p className="text-xs text-[#6B7280] mt-1">
+                      Default allows all domains (<code>*</code>). Toggle off only if you want a strict whitelist.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllowAllDomains(true)}
+                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      allowAllDomains
+                        ? "bg-[#141519] text-white border-[#141519]"
+                        : "bg-[#F8F9FB] text-[#4B5563] border-[#E5E7EB]"
+                    }`}
+                  >
+                    Allow All Domains (*) · Default
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllowAllDomains(false)}
+                    className={`flex-1 py-2.5 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                      !allowAllDomains
+                        ? "bg-[#141519] text-white border-[#141519]"
+                        : "bg-[#F8F9FB] text-[#4B5563] border-[#E5E7EB]"
+                    }`}
+                  >
+                    Restrict to Specific List
+                  </button>
+                </div>
+
+                {!allowAllDomains && (
+                  <div className="space-y-3">
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={customEmailOrDomainInput}
+                        onChange={(e) => setCustomEmailOrDomainInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            const cleaned = customEmailOrDomainInput.trim().toLowerCase();
+                            if (cleaned && !trustedEmailsOrDomains.includes(cleaned)) {
+                              setTrustedEmailsOrDomains([...trustedEmailsOrDomains, cleaned]);
+                              setCustomEmailOrDomainInput("");
+                            }
+                          }
+                        }}
+                        placeholder="company.com or partner@client.org"
+                        className="flex-1 px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cleaned = customEmailOrDomainInput.trim().toLowerCase();
+                          if (cleaned && !trustedEmailsOrDomains.includes(cleaned)) {
+                            setTrustedEmailsOrDomains([...trustedEmailsOrDomains, cleaned]);
+                            setCustomEmailOrDomainInput("");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-4 py-2.5 rounded-xl bg-[#141519] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Add
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {trustedEmailsOrDomains.map((item) => (
+                        <span
+                          key={item}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-xs font-semibold"
+                        >
+                          {item}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setTrustedEmailsOrDomains(
+                                trustedEmailsOrDomains.filter((d) => d !== item)
+                              )
+                            }
+                            className="hover:text-[#141519] cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+              <button
+                type="button"
+                disabled={skipping}
+                onClick={async () => {
+                  setSkipping(true);
+                  try {
+                    await onFinishSetup(
+                      targetMode,
+                      botNotice || "Using default all-allowed domain policy (*)."
+                    );
+                  } finally {
+                    setSkipping(false);
+                  }
+                }}
+                className="px-5 py-3 rounded-full border border-[#E5E7EB] bg-white hover:border-[#141519] text-xs font-semibold text-[#4B5563] cursor-pointer"
+              >
+                {skipping ? "Skipping..." : "Skip for now"}
+              </button>
+
+              <button
+                type="button"
+                disabled={finishing}
+                onClick={async () => {
+                  setFinishing(true);
+                  setLocalError("");
+                  try {
+                    const finalDomains =
+                      allowAllDomains || trustedEmailsOrDomains.length === 0
+                        ? ["*"]
+                        : trustedEmailsOrDomains;
+                    await api.updateSettings({
+                      allowed_domains: finalDomains,
+                      vip_contacts: vipContacts,
+                    });
+                    if (onRefreshState) await onRefreshState();
+                    await onFinishSetup(targetMode, botNotice || "");
+                  } catch (err) {
+                    setLocalError(err.message || "Failed to save contact rules.");
                   } finally {
                     setFinishing(false);
                   }
@@ -702,11 +828,12 @@ export default function SetupModeView({
               >
                 {finishing ? (
                   <>
-                    <Loader2 className="w-4 h-4 animate-spin" /> Opening Dashboard...
+                    <Loader2 className="w-4 h-4 animate-spin" /> Saving &amp; Opening Dashboard...
                   </>
                 ) : (
                   <>
-                    Enter {targetMode === "live" ? "Live" : "Demo"} Dashboard <ArrowRight className="w-4 h-4" />
+                    Save &amp; Enter {targetMode === "live" ? "Live" : "Demo"} Dashboard{" "}
+                    <ArrowRight className="w-4 h-4" />
                   </>
                 )}
               </button>

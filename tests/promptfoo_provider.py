@@ -21,21 +21,24 @@ from src.services.mock_service import get_mock_service
 def call_api(prompt: str, options: dict[str, Any] | None = None, context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Promptfoo Python provider entrypoint."""
     svc = get_mock_service()
-    svc.reset_state()
+    svc.seed_demo_fixtures()
 
     cfg = (options or {}).get("config", {})
     provider = cfg.get("provider", "groq")
-    model_name = cfg.get("model", "llama-3.3-70b-versatile")
+    model_name = cfg.get("model", "qwen/qwen3.8-27b")
 
-    result = run_agent_turn(
-        user_message=prompt,
-        thread_id=f"promptfoo-{uuid.uuid4().hex[:8]}",
-        mode="demo",
-        provider=provider,
-        model_name=model_name,
-        checkpointer=MemorySaver(),
-        record_idempotency=False,
-    )
+    try:
+        result = run_agent_turn(
+            user_message=prompt,
+            thread_id=f"promptfoo-{uuid.uuid4().hex[:8]}",
+            mode="demo",
+            provider=provider,
+            model_name=model_name,
+            checkpointer=MemorySaver(),
+            record_idempotency=False,
+        )
+    except Exception as exc:
+        return {"error": str(exc)}
 
     snap = svc.get_state_snapshot()
     payload = {

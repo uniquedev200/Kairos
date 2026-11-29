@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -14,6 +17,9 @@ from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
 from src.security.guard import PromptGuardResult, screen_and_sanitize_attachments, screen_prompt_injection
 from src.services.live_stubs import LiveConfigurationError
 from src.services.mock_service import get_active_service, get_mock_service
+
+
+_WATCHER_STATE_FILE = Path.home() / ".config" / "kairos" / "watcher_state.json"
 
 
 class AutonomousInboxWatcher:
@@ -45,6 +51,47 @@ class AutonomousInboxWatcher:
         self.security_alerts: list[dict[str, Any]] = []
         self.agent_notifications: list[dict[str, Any]] = []
         self.chat_turn_meta: dict[str, list[dict[str, Any]]] = {}
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        if config._running_under_pytest() or not _WATCHER_STATE_FILE.exists():
+            return
+        try:
+            data = json.loads(_WATCHER_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self.cycles_completed = int(data.get("cycles_completed") or 0)
+                self.emails_processed_count = int(data.get("emails_processed_count") or 0)
+                self.activity_log = list(data.get("activity_log") or [])[:80]
+                self.trace_events = list(data.get("trace_events") or [])[-120:]
+                self.run_traces = list(data.get("run_traces") or [])[:40]
+                self.security_alerts = list(data.get("security_alerts") or [])[:80]
+                self.agent_notifications = list(data.get("agent_notifications") or [])[:50]
+                self.chat_turn_meta = dict(data.get("chat_turn_meta") or {})
+        except Exception:
+            pass
+
+    def _save_persisted_state(self) -> None:
+        if config._running_under_pytest():
+            return
+        try:
+            with self._lock:
+                payload = {
+                    "cycles_completed": self.cycles_completed,
+                    "emails_processed_count": self.emails_processed_count,
+                    "activity_log": self.activity_log[:80],
+                    "trace_events": self.trace_events[-120:],
+                    "run_traces": self.run_traces[:40],
+                    "security_alerts": self.security_alerts[:80],
+                    "agent_notifications": self.agent_notifications[:50],
+                    "chat_turn_meta": self.chat_turn_meta,
+                }
+            _WATCHER_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _WATCHER_STATE_FILE.write_text(
+                json.dumps(payload, indent=2, default=str), encoding="utf-8"
+            )
+            os.chmod(_WATCHER_STATE_FILE, 0o600)
+        except Exception:
+            pass
 
     def _get_ledger(self) -> PostgresIdempotencyLedger:
         active_mode = config.get_agent_mode()
@@ -75,18 +122,18 @@ class AutonomousInboxWatcher:
                 },
             )
             self.activity_log = self.activity_log[:80]
+        self._save_persisted_state()
 
     def start(self) -> None:
-        """Start the background monitoring loop if not already running."""
+        """Start the background monitoring loop while preserving persisted logs and processed ledgers."""
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            if config.get_agent_mode() == "demo":
-                # MockSandboxService starts fresh each server boot; clear stale demo ledger & rotate boot_id
-                self._get_ledger().clear()
-                self.boot_id = uuid.uuid4().hex[:8]
-            else:
-                self.restore_live_state()
+            self._load_persisted_state()
+            ledger = self._get_ledger()
+            self.emails_processed_count = max(
+                self.emails_processed_count, len(ledger.list_processed())
+            )
             self._stop_event.clear()
             self.running = True
             self._thread = threading.Thread(
@@ -155,6 +202,7 @@ class AutonomousInboxWatcher:
             self.last_error = None
             self.boot_id = uuid.uuid4().hex[:8]
         PostgresIdempotencyLedger(mode="demo").clear()
+        self._save_persisted_state()
 
     def record_chat_meta(self, thread_id: str, meta: dict[str, Any]) -> None:
         """Store per-turn Chain-of-Thought metadata for tab switches & reloads."""
@@ -163,6 +211,7 @@ class AutonomousInboxWatcher:
             lst.append(meta)
             max_keep = int(config.get_session_value("sliding_window_turns", config.SLIDING_WINDOW_TURNS))
             self.chat_turn_meta[thread_id] = lst[-max(1, max_keep):]
+        self._save_persisted_state()
 
     def record_agent_notification(
         self,
@@ -220,6 +269,8 @@ class AutonomousInboxWatcher:
             else:
                 self.run_traces.insert(0, enriched)
                 self.run_traces = self.run_traces[:40]
+        if enriched.get("status") != "running":
+            self._save_persisted_state()
 
     def record_run_trace(self, run_trace: dict[str, Any], title: str, trigger: str) -> None:
         """Record a structured run trace."""
@@ -551,6 +602,20 @@ class AutonomousInboxWatcher:
                     email_id=email_id,
                     meta={"cooldown_seconds": backoff_s, "attempt": attempt},
                 )
+                if not config._running_under_pytest() and attempt == 1:
+                    try:
+                        from src.services.telegram_bot import get_telegram_service
+
+                        get_telegram_service().send_agent_notification(
+                            title=f"Issue processing email ({email.get('subject') or email_id})",
+                            summary="Something went wrong while processing this email. Details were logged in Kairos Monitor.",
+                            priority="normal",
+                            category="error",
+                            source_email_id=email_id,
+                            non_blocking=True,
+                        )
+                    except Exception:
+                        pass
                 continue
 
             self._email_cooldown_until.pop(email_id, None)

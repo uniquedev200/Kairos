@@ -768,13 +768,13 @@ def _tab_test_runner() -> None:
             with st.spinner("Running pytest..."):
                 st.session_state["test_output"] = _run_cli_suite([py_exe, "-m", "pytest", "-v"])
     with b2:
-        if st.button("🧩 Run Service & DeepEval", use_container_width=True):
-            with st.spinner("Running service & trajectory checks..."):
+        if st.button("🧩 Run Service Tests", use_container_width=True):
+            with st.spinner("Running service & guardrail tests..."):
                 st.session_state["test_output"] = _run_cli_suite(
-                    [py_exe, "-m", "pytest", "-v", "tests/test_services.py", "tests/test_agent_deepeval.py"]
+                    [py_exe, "-m", "pytest", "-v", "tests/test_services.py"]
                 )
     with b3:
-        if st.button("🛡️ Run Giskard Trap Pack", use_container_width=True):
+        if st.button("🛡️ Run Giskard Security Scan", use_container_width=True):
             with st.spinner("Running adversarial security scan..."):
                 st.session_state["test_output"] = _run_cli_suite(
                     [py_exe, "-m", "pytest", "-v", "tests/test_security_giskard.py"]
@@ -786,7 +786,7 @@ def _tab_test_runner() -> None:
                     ["promptfoo", "eval", "-c", "promptfooconfig.yaml", "--no-cache"]
                 )
 
-    report_path = config.TESTS_DIR / "trap_pack_scan_report.html"
+    report_path = config.TESTS_DIR / "giskard_security_scan_report.html"
     if report_path.exists():
         st.success(f"Security scan report generated: `{report_path}`")
 

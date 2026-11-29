@@ -870,6 +870,21 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
             self.trigger_background_refresh()
             return {"cleared_count": len(deleted_ids), "deleted_ids": deleted_ids, "days": days}
 
+    def clear_local_cache_and_hitl(self) -> None:
+        """Reset in-memory live caches and private live_hitl.json file cleanly."""
+        with self._lock:
+            self.hitl_queue = []
+            self._snapshot_cache = None
+            self._snapshot_ts = 0.0
+            self._events_cache = None
+            self._events_ts = 0.0
+            self._emails_cache = []
+        if not config._running_under_pytest() and LIVE_HITL_FILE.exists():
+            try:
+                LIVE_HITL_FILE.unlink()
+            except Exception:
+                pass
+
     def fetch_recent_emails_for_rag(
         self,
         limit: int = 20,

@@ -34,6 +34,82 @@ _splitter = RecursiveCharacterTextSplitter(
 )
 
 
+_RAG_STOPWORDS: set[str] = {
+    "the", "and", "for", "with", "from", "that", "this", "have", "has", "had",
+    "was", "were", "are", "you", "your", "our", "not", "but", "can", "could",
+    "would", "will", "should", "what", "when", "where", "who", "how", "why",
+    "did", "does", "all", "any", "some", "about", "into", "onto", "over",
+    "please", "hello", "hey", "hi", "thanks", "thank", "check", "read",
+    "find", "show", "list", "get", "tell", "give", "email", "emails", "mail",
+    "mails", "inbox", "message", "messages", "today", "tomorrow", "yesterday",
+}
+
+
+def _semantic_text_for_embedding(text: str, metadata: Optional[dict[str, Any]] = None) -> str:
+    """Strip repetitive '[EMAIL CONTEXT]' boilerplate so BGE vectors reflect real content, not headers."""
+    stripped = re.sub(
+        r"^\[EMAIL CONTEXT\][\s\S]*?^-{6,}\n*",
+        "",
+        str(text or ""),
+        flags=re.MULTILINE,
+    ).strip()
+    meta = metadata or {}
+    subj = str(meta.get("subject") or "").strip()
+    sender = str(meta.get("sender") or "").strip()
+    parts = [p for p in (f"Subject: {subj}" if subj else "", f"From: {sender}" if sender else "", stripped) if p]
+    return "\n".join(parts) if parts else str(text or "")
+
+
+def _extract_meaningful_tokens(text: str) -> set[str]:
+    tokens = set()
+    for tok in re.findall(r"[a-z0-9]{3,}", str(text or "").lower()):
+        if tok not in _RAG_STOPWORDS:
+            tokens.add(tok)
+    return tokens
+
+
+def _extract_named_entities(text: str) -> set[str]:
+    """Detect capitalized non-sentence-start names or explicit email local parts mentioned by user."""
+    entities: set[str] = set()
+    for m in re.finditer(r"([\w.+-]+)@[\w.-]+\.\w+", str(text or "").lower()):
+        local = m.group(1).strip()
+        if len(local) >= 3 and local not in _RAG_STOPWORDS:
+            entities.add(local)
+    words = re.findall(r"\b[A-Z][a-z]{2,}\b", str(text or ""))
+    for w in words[1:]:
+        wl = w.lower()
+        if wl not in _RAG_STOPWORDS:
+            entities.add(wl)
+    return entities
+
+
+def _is_relevant_tier2_match(query_text: str, doc: Document, cos_sim: Optional[float]) -> bool:
+    """Reject unrelated top-K vector noise by checking normalized cosine similarity + lexical/entity signal."""
+    doc_blob = (
+        f"{doc.metadata.get('subject', '')} "
+        f"{doc.metadata.get('sender', '')} "
+        f"{doc.metadata.get('recipient', '')} "
+        f"{doc.page_content or ''}"
+    ).lower()
+    q_tokens = _extract_meaningful_tokens(query_text)
+    entities = _extract_named_entities(query_text)
+
+    if not q_tokens:
+        # Pure generic/greeting queries with zero topic/entity tokens should not pull random chunks
+        return bool(cos_sim is not None and cos_sim >= 0.78)
+
+    overlap = sum(1 for tok in q_tokens if tok in doc_blob)
+    if entities and not any(ent in doc_blob for ent in entities):
+        if cos_sim is None or cos_sim < 0.74:
+            return False
+
+    if cos_sim is None:
+        return overlap >= 1
+    if overlap >= 1:
+        return cos_sim >= 0.58
+    return cos_sim >= 0.73
+
+
 def _pad_or_fit_vector(vec: list[float], target_dim: int) -> list[float]:
     """Right-zero-pad normalized BGE vectors to match a larger Upstash cosine index dimension.
 
@@ -108,7 +184,7 @@ class UpstashVectorStore:
     def add_documents(self, documents: list[Document], ids: Optional[list[str]] = None) -> list[str]:
         if not documents:
             return []
-        texts = [d.page_content for d in documents]
+        texts = [_semantic_text_for_embedding(d.page_content, d.metadata) for d in documents]
         raw_vecs = self.embedding_function.embed_documents(texts)
         assigned_ids: list[str] = []
         payload: list[dict[str, Any]] = []
@@ -170,6 +246,16 @@ class UpstashVectorStore:
             return
         resp = self._client.post(f"{self.rest_url}/delete", json=ids)
         resp.raise_for_status()
+
+    def reset_index(self) -> bool:
+        """Delete all vectors in the Upstash Vector index."""
+        try:
+            resp = self._client.post(f"{self.rest_url}/reset")
+            if resp.is_success:
+                return True
+        except Exception:
+            pass
+        return False
 
 
 def build_envelope_header(email: Dict[str, Any]) -> str:
@@ -414,12 +500,50 @@ def sync_sender_history(
     return indexed_count
 
 
+def _search_with_cos_scores(
+    store: Any,
+    query: str,
+    k: int,
+    filter_dict: Optional[dict[str, Any]] = None,
+) -> list[tuple[Document, Optional[float]]]:
+    """Run vector search and normalize similarity to true cosine [-1, 1] across Upstash & Chroma."""
+    if isinstance(store, UpstashVectorStore):
+        docs = store.similarity_search(query=query, k=k, filter=filter_dict)
+        out: list[tuple[Document, Optional[float]]] = []
+        for d in docs:
+            sc = d.metadata.get("score")
+            cos_sim = (2.0 * float(sc) - 1.0) if sc is not None else None
+            if cos_sim is not None:
+                d.metadata["cos_sim"] = round(cos_sim, 4)
+            out.append((d, cos_sim))
+        return out
+
+    if hasattr(store, "similarity_search_with_score"):
+        try:
+            pairs = (
+                store.similarity_search_with_score(query, k=k, filter=filter_dict)
+                if filter_dict
+                else store.similarity_search_with_score(query, k=k)
+            )
+            out = []
+            for doc, dist in pairs:
+                cos_sim = 1.0 - float(dist) / 2.0
+                doc.metadata["cos_sim"] = round(cos_sim, 4)
+                out.append((doc, cos_sim))
+            return out
+        except Exception:
+            pass
+
+    docs = store.similarity_search(query=query, k=k, filter=filter_dict) if filter_dict else store.similarity_search(query=query, k=k)
+    return [(d, None) for d in docs]
+
+
 def retrieve_email_context_with_meta(
     incoming_email: Dict[str, Any],
     vector_store: Optional[Any] = None,
     k: int = 4,
 ) -> dict[str, Any]:
-    """Two-Tier Retrieval Strategy with structured trace metadata for LangGraph monitoring."""
+    """Two-Tier Retrieval Strategy with thread/sender/recipient lookup and cosine/lexical gating."""
     store = vector_store or get_vector_store()
     backend = "upstash_vector" if isinstance(store, UpstashVectorStore) else "chroma_local"
     incoming_id = str(incoming_email.get("id", "") or "").strip()
@@ -433,12 +557,28 @@ def retrieve_email_context_with_meta(
     tier1_hits = 0
     tier2_hits = 0
 
-    def _add_matches(matches: list[Document]) -> int:
+    def _add_matches(
+        matches: list[tuple[Document, Optional[float]]],
+        is_tier2: bool = False,
+        query_text: str = "",
+    ) -> int:
+        from src.agent.persistence import _is_seeded_demo_record
+
+        is_live_global = vector_store is None and config.get_agent_mode() == "live"
         added = 0
-        for doc in matches:
-            eid = doc.metadata.get("email_id")
-            if incoming_id and str(eid) == incoming_id:
+        for doc, cos_sim in matches:
+            eid = str(doc.metadata.get("email_id") or "")
+            if incoming_id and eid == incoming_id:
                 continue
+            if is_live_global and _is_seeded_demo_record(
+                eid,
+                f"{doc.metadata.get('sender', '')} {doc.metadata.get('recipient', '')}",
+            ):
+                continue
+
+            if is_tier2 and not _is_relevant_tier2_match(query_text, doc, cos_sim):
+                continue
+
             key = (eid, doc.metadata.get("chunk_index"))
             if key not in seen_chunk_keys:
                 seen_chunk_keys.add(key)
@@ -446,24 +586,27 @@ def retrieve_email_context_with_meta(
                 added += 1
         return added
 
-    # --- TIER 1: Deterministic Thread / Sender Lookup ---
+    # --- TIER 1: Deterministic Thread / Sender / Recipient Lookup ---
     query_intent = f"{subject} {body[:200]}".strip() or "meeting schedule time negotiation context"
     for filter_dict in (
         {"thread_id": thread_id} if thread_id else None,
         {"sender": sender} if sender else None,
+        {"recipient": sender} if sender else None,
     ):
         if not filter_dict or len(collected_docs) >= k:
             continue
         try:
-            tier1_hits += _add_matches(store.similarity_search(query=query_intent, k=k, filter=filter_dict))
+            hits = _search_with_cos_scores(store, query=query_intent, k=k, filter_dict=filter_dict)
+            tier1_hits += _add_matches(hits, is_tier2=False, query_text=query_intent)
         except Exception:
             pass
 
-    # --- TIER 2: Semantic Vector Similarity Search ---
+    # --- TIER 2: Semantic Vector Similarity Search with Cosine & Lexical Relevance Gate ---
     if body or subject:
         search_query = f"{subject} {body[:350]}".strip()
         try:
-            tier2_hits += _add_matches(store.similarity_search(query=search_query, k=k))
+            hits = _search_with_cos_scores(store, query=search_query, k=max(k * 2, 6))
+            tier2_hits += _add_matches(hits, is_tier2=True, query_text=search_query)
         except Exception:
             pass
 
@@ -479,10 +622,15 @@ def retrieve_email_context_with_meta(
         )
 
     matched_ids: list[str] = []
+    matched_senders: list[str] = []
     for d in selected:
         eid = str(d.metadata.get("email_id") or "")
         if eid and eid not in matched_ids:
             matched_ids.append(eid)
+        for key in ("sender", "recipient"):
+            addr = str(d.metadata.get(key) or "").strip().lower()
+            if addr and "@" in addr and addr not in matched_senders:
+                matched_senders.append(addr)
 
     return {
         "context": context,
@@ -492,6 +640,7 @@ def retrieve_email_context_with_meta(
         "injected": bool(selected),
         "backend": backend,
         "matched_email_ids": matched_ids,
+        "matched_senders": matched_senders,
         "query_preview": (f"{subject} {body}".strip() or query_intent)[:180],
     }
 
@@ -561,3 +710,65 @@ def record_rag_sync(selected_addresses: list[str], indexed_count: int) -> None:
     except Exception:
         pass
     _save_rag_state(state)
+
+
+def clear_rag_data(vector_store: Optional[Any] = None) -> dict[str, Any]:
+    """Erase all indexed RAG vectors (Upstash + local ChromaDB), sync metadata, and selected contacts."""
+    global _CACHED_STORE, _CACHED_STORE_KEY
+    upstash_cleared = False
+    chroma_cleared = False
+
+    store = vector_store or get_vector_store()
+    if isinstance(store, UpstashVectorStore):
+        if vector_store is not None or not config._running_under_pytest():
+            upstash_cleared = store.reset_index()
+        # Also clear fallback ChromaDB on disk cleanly
+        try:
+            chroma = _build_chroma_store(DEFAULT_COLLECTION, _CHROMA_DIR)
+            if hasattr(chroma, "delete_collection"):
+                chroma.delete_collection()
+                chroma_cleared = True
+        except Exception:
+            pass
+    else:
+        try:
+            if hasattr(store, "delete_collection"):
+                store.delete_collection()
+                chroma_cleared = True
+        except Exception:
+            pass
+
+    if not config._running_under_pytest():
+        import shutil
+
+        try:
+            if os.path.isdir(_CHROMA_DIR):
+                shutil.rmtree(_CHROMA_DIR, ignore_errors=True)
+                os.makedirs(_CHROMA_DIR, exist_ok=True)
+                chroma_cleared = True
+        except Exception:
+            pass
+        try:
+            _save_rag_state(
+                {
+                    "last_sync_at": None,
+                    "selected_addresses": [],
+                    "indexed_emails": [],
+                    "last_synced_count": 0,
+                    "last_vector_count": 0,
+                }
+            )
+        except Exception:
+            pass
+
+    with _STORE_LOCK:
+        _CACHED_STORE = None
+        _CACHED_STORE_KEY = None
+
+    config.set_session_value("rag_sync_contacts", [])
+    config.save_persistent_settings()
+    return {
+        "cleared": True,
+        "upstash_cleared": upstash_cleared,
+        "chroma_cleared": chroma_cleared,
+    }

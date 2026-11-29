@@ -12,6 +12,7 @@ import LiveMonitorView from "./components/LiveMonitorView.jsx";
 import SettingsView from "./components/SettingsView.jsx";
 import {
   DispatchedView,
+  NotificationsView,
   ScheduledView,
   SecurityView,
   TelemetryView,
@@ -22,6 +23,7 @@ const PAGE_TITLES = {
   overview: "Dashboard",
   compose: "Compose Email",
   chat: "Agent Chat",
+  notifications: "Notifications",
   hitl: "HITL Approvals Queue",
   dispatched: "Dispatched Actions",
   scheduled: "Scheduled Calendar",
@@ -42,8 +44,31 @@ function getOrCreateThreadId() {
   return tid;
 }
 
+const VALID_TABS = new Set([
+  "home",
+  "setup",
+  ...Object.keys(PAGE_TITLES),
+]);
+
+function getInitialTab() {
+  try {
+    const saved = window.localStorage.getItem("kairos_active_tab");
+    if (saved && VALID_TABS.has(saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "home";
+}
+
+function isMessagingConfigured(data) {
+  const m = data?.messaging || {};
+  return Boolean(m.onboarding_done || (m.telegram?.configured && m.telegram?.enabled));
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState("home");
+  const [activeTab, setActiveTab] = useState(() => getInitialTab());
   const [stateData, setStateData] = useState(null);
   const [bannerError, setBannerError] = useState("");
   const [oauthNotice, setOauthNotice] = useState("");
@@ -106,29 +131,52 @@ export default function App() {
           code: codeParam,
           state: stateParam,
         })
-        .then((res) => {
+        .then(async (res) => {
           const email = res?.google_oauth?.email || "";
-          setOauthNotice(
-            `Google Workspace connected${email ? ` (${email})` : ""}. Next step: optionally connect a Telegram or Slack bot for HITL approvals.`
-          );
           setOauthError("");
-          setSetupPendingMode("live");
-          setSetupInitialStep("messaging");
-          setActiveTab("setup");
+          const latest = await api.getState().catch(() => null);
+          if (isMessagingConfigured(latest)) {
+            await api.switchMode("live").catch(() => null);
+            setOauthNotice(`Google Workspace connected${email ? ` (${email})` : ""}.`);
+            setActiveTab("overview");
+          } else {
+            setOauthNotice(
+              `Google Workspace connected${email ? ` (${email})` : ""}. Next: connect Telegram to receive notifications & HITL approvals in your everyday chat app.`
+            );
+            setSetupPendingMode("live");
+            setSetupInitialStep("messaging");
+            setActiveTab("setup");
+          }
           refresh();
         })
         .catch((err) => setOauthError(err.message));
       window.history.replaceState({}, "", "/");
     } else if (oauthParam === "connected") {
-      setOauthNotice(
-        `Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}. Next step: optionally connect a Telegram or Slack bot for HITL approvals.`
-      );
-      setSetupPendingMode("live");
-      setSetupInitialStep("messaging");
-      setActiveTab("setup");
+      api
+        .getState()
+        .then(async (latest) => {
+          if (isMessagingConfigured(latest)) {
+            await api.switchMode("live").catch(() => null);
+            setOauthNotice(`Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}.`);
+            setActiveTab("overview");
+          } else {
+            setOauthNotice(
+              `Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}. Next: connect Telegram to receive notifications & HITL approvals in your everyday chat app.`
+            );
+            setSetupPendingMode("live");
+            setSetupInitialStep("messaging");
+            setActiveTab("setup");
+          }
+          refresh();
+        })
+        .catch(() => {
+          setSetupPendingMode("live");
+          setSetupInitialStep("messaging");
+          setActiveTab("setup");
+        });
       window.history.replaceState({}, "", "/");
-    } else if (tabParam === "overview") {
-      setActiveTab("overview");
+    } else if (tabParam && VALID_TABS.has(tabParam)) {
+      setActiveTab(tabParam);
       window.history.replaceState({}, "", "/");
     } else if (setupParam === "live" || oauthErrParam) {
       setActiveTab("setup");
@@ -145,8 +193,16 @@ export default function App() {
   }, [refresh, loadChatHistory, chatThreadId]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem("kairos_active_tab", activeTab);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
     const isLive = stateData?.settings?.agent_mode === "live";
-    if (isLive && (activeTab === "compose" || activeTab === "scheduled")) {
+    if (isLive && activeTab === "compose") {
       setActiveTab("overview");
     }
   }, [stateData?.settings?.agent_mode, activeTab]);
@@ -220,16 +276,33 @@ export default function App() {
           });
         });
       } else if (res) {
+        const safeReply =
+          res.reply && String(res.reply).trim()
+            ? res.reply
+            : "⚠️ Something went wrong while generating a response. Please try again shortly.";
         setChatMessages((prev) => [
           ...prev,
-          { role: "assistant", content: res.reply, meta: res },
+          { role: "assistant", content: safeReply, meta: res },
+        ]);
+      } else {
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            content:
+              "⚠️ Something went wrong while contacting the AI assistant. Please try again shortly.",
+          },
         ]);
       }
       await refresh();
-    } catch (err) {
+    } catch {
       setChatMessages((prev) => [
         ...prev,
-        { role: "assistant", content: `Error: ${err.message}` },
+        {
+          role: "assistant",
+          content:
+            "⚠️ Something went wrong while contacting the AI assistant. Please check your connection or try again shortly.",
+        },
       ]);
     } finally {
       setLiveThinkingTrace(null);
@@ -357,6 +430,7 @@ export default function App() {
             stateData={stateData}
             onInjectEmail={handleInjectEmail}
             onResetSandbox={handleResetSandbox}
+            onRefresh={refresh}
           />
         )}
         {activeTab === "hitl" && (
@@ -377,7 +451,16 @@ export default function App() {
             }}
           />
         )}
-        {activeTab === "scheduled" && <ScheduledView stateData={stateData} />}
+        {activeTab === "scheduled" && <ScheduledView stateData={stateData} onRefresh={refresh} />}
+        {activeTab === "notifications" && (
+          <NotificationsView
+            stateData={stateData}
+            onClearNotifications={async () => {
+              await api.clearAgentNotifications();
+              await refresh();
+            }}
+          />
+        )}
         {activeTab === "chat" && (
           <AgentChatView
             stateData={stateData}
@@ -430,6 +513,22 @@ export default function App() {
             onResetMockState={async () => {
               await api.resetSandbox(true);
               await refresh();
+            }}
+            onFullResetWorkspace={async () => {
+              await api.fullResetWorkspace();
+              try {
+                window.localStorage.removeItem("kairos_active_tab");
+              } catch {
+                // ignore storage errors
+              }
+              handleNewChatThread();
+              setOauthNotice("");
+              setOauthError("");
+              setBannerError("");
+              setSetupPendingMode("demo");
+              setSetupInitialStep("mode");
+              await refresh();
+              setActiveTab("home");
             }}
           />
         )}

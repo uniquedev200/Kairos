@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -25,11 +26,11 @@ if str(_PROJECT_ROOT) not in sys.path:
 from src import config
 from src.agent.graph import get_thread_chat_history, run_agent_turn
 from src.agent.persistence import get_checkpointer, get_postgres_sync_status
-from src.agent.rag import get_rag_status, record_rag_sync, sync_sender_history
+from src.agent.rag import clear_rag_data, get_rag_status, record_rag_sync, sync_sender_history
 from src.agent.watcher import get_watcher
 from src.monitoring.observers import init_observability_callbacks, invalidate_callbacks_cache
 from src.monitoring.otel import clear_spans, export_traces_to_json, get_exported_spans, init_otel_tracer
-from src.monitoring.phoenix_setup import init_phoenix
+from src.monitoring.phoenix_setup import get_phoenix_status, init_phoenix
 from src.services.google_live import get_google_live_service
 from src.services.google_oauth import (
     build_authorization_url,
@@ -99,6 +100,19 @@ class InjectEmailRequest(BaseModel):
     recipient: str = "me@agentware.ai"
     auto_process: bool = True
     attachments: Optional[list[dict[str, Any]]] = None
+
+
+class SandboxEventRequest(BaseModel):
+    title: str
+    start_time: str
+    end_time: str
+    attendees: list[str] = Field(default_factory=list)
+    description: str = ""
+    status: str = "confirmed"
+
+
+class SandboxEmailReadRequest(BaseModel):
+    is_unread: bool = False
 
 
 class HITLDecisionRequest(BaseModel):
@@ -200,7 +214,7 @@ class GoogleOAuthExchangeRequest(BaseModel):
 
 
 class TestRunRequest(BaseModel):
-    suite: str = Field(default="all", pattern="^(all|services_deepeval|giskard|promptfoo)$")
+    suite: str = Field(default="all", pattern="^(all|services|giskard|promptfoo)$")
 
 
 class RagSyncRequest(BaseModel):
@@ -259,7 +273,8 @@ def get_state() -> dict[str, Any]:
         "postgres_sync": get_postgres_sync_status(),
         "otel_spans": get_exported_spans()[-60:],
         "phoenix_url": f"http://localhost:{config.PHOENIX_PORT}",
-        "giskard_report_exists": (config.TESTS_DIR / "trap_pack_scan_report.html").exists(),
+        "phoenix": get_phoenix_status(),
+        "giskard_report_exists": (config.TESTS_DIR / "giskard_security_scan_report.html").exists(),
         "rag_status": get_rag_status(include_count=False),
         "messaging": {
             "telegram": get_telegram_service().get_status(verify_remote=False),
@@ -280,11 +295,9 @@ def switch_mode(req: ModeRequest) -> dict[str, Any]:
     config.save_persistent_settings()
     if prev_mode != req.mode:
         if req.mode == "live":
-            get_watcher().restore_live_state()
             if is_google_oauth_connected():
                 get_google_live_service().invalidate_cache(trigger_bg=True)
-        else:
-            get_watcher().clear_runtime_logs()
+        get_watcher()._get_ledger()
     get_watcher().trigger_now()
     return {"mode": config.get_agent_mode()}
 
@@ -326,6 +339,41 @@ def inject_email(req: InjectEmailRequest) -> dict[str, Any]:
     return {"email": created, "auto_triggered": bool(req.auto_process and config.get_agent_mode() == "demo")}
 
 
+@app.post("/api/sandbox/create-event")
+def sandbox_create_event(req: SandboxEventRequest) -> dict[str, Any]:
+    """Create a demo calendar event in MockSandboxService only (never touches Google Calendar)."""
+    ev = get_mock_service().create_event(
+        title=req.title,
+        start_time=req.start_time,
+        end_time=req.end_time,
+        attendees=req.attendees,
+        description=req.description,
+        status=req.status,
+    )
+    return {"event": ev}
+
+
+@app.delete("/api/sandbox/events/{event_id}")
+def sandbox_delete_event(event_id: str) -> dict[str, Any]:
+    """Delete a demo calendar event in MockSandboxService only."""
+    return {"deleted": get_mock_service().delete_event(event_id)}
+
+
+@app.post("/api/sandbox/emails/{email_id}/read")
+def sandbox_set_email_read(email_id: str, req: SandboxEmailReadRequest) -> dict[str, Any]:
+    """Toggle read/unread state of a mock sandbox email."""
+    updated = get_mock_service().set_email_read(email_id, is_unread=req.is_unread)
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Email '{email_id}' not found.")
+    return {"email": updated}
+
+
+@app.delete("/api/sandbox/emails/{email_id}")
+def sandbox_delete_email(email_id: str) -> dict[str, Any]:
+    """Delete a mock sandbox email."""
+    return {"deleted": get_mock_service().delete_email(email_id)}
+
+
 @app.post("/api/notifications/clear")
 def clear_agent_notifications() -> dict[str, Any]:
     w = get_watcher()
@@ -341,6 +389,12 @@ def reset_sandbox(auto_process: bool = True) -> dict[str, Any]:
     if config.get_agent_mode() == "demo":
         watcher = get_watcher()
         watcher.clear_runtime_logs()
+        try:
+            from src.agent.rag import clear_rag_data
+
+            clear_rag_data()
+        except Exception:
+            pass
         if auto_process:
             watcher.trigger_now()
     return {"reset": True, "sandbox": snap}
@@ -397,14 +451,36 @@ def chat_with_agent(req: ChatRequest) -> dict[str, Any]:
     tid = req.thread_id or f"chat-{uuid.uuid4().hex[:8]}"
     watcher = get_watcher()
     title = f"Chat Turn: {req.message[:48]}"
-    res = run_agent_turn(
-        user_message=req.message,
-        thread_id=tid,
-        mode=config.get_agent_mode(),
-        record_idempotency=False,
-        screen_user_input=False,
-        on_step=lambda rt: watcher.upsert_run_trace(rt, title=title, trigger="interactive_chat"),
-    )
+    try:
+        res = run_agent_turn(
+            user_message=req.message,
+            thread_id=tid,
+            mode=config.get_agent_mode(),
+            record_idempotency=False,
+            screen_user_input=False,
+            on_step=lambda rt: watcher.upsert_run_trace(rt, title=title, trigger="interactive_chat"),
+        )
+    except Exception as exc:
+        from src.services.telegram_bot import format_graceful_error
+
+        graceful = format_graceful_error(exc)
+        err_meta = {
+            "step_count": 0,
+            "tool_trajectory": [],
+            "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "staged_actions": [],
+            "security_alerts": [],
+            "run_trace": None,
+            "error": True,
+        }
+        watcher.record_chat_meta(tid, err_meta)
+        return {
+            "reply": graceful,
+            "thread_id": tid,
+            **err_meta,
+            "saved_history": [],
+        }
+
     watcher.trace_events.extend(res.get("trace_events", []))
     watcher.security_alerts.extend(res.get("security_alerts", []))
     if res.get("run_trace"):
@@ -423,7 +499,11 @@ def chat_with_agent(req: ChatRequest) -> dict[str, Any]:
     }
     watcher.record_chat_meta(tid, turn_meta)
     return {
-        "reply": res["reply"],
+        "reply": (
+            res["reply"]
+            if str(res.get("reply") or "").strip()
+            else "⚠️ Something went wrong while generating a response. Please try again shortly."
+        ),
         "thread_id": tid,
         **turn_meta,
         "saved_history": res.get("saved_history", []),
@@ -469,7 +549,11 @@ def chat_stream(req: ChatRequest):
                 {
                     "type": "done",
                     "result": {
-                        "reply": res["reply"],
+                        "reply": (
+                            res["reply"]
+                            if str(res.get("reply") or "").strip()
+                            else "⚠️ Something went wrong while generating a response. Please try again shortly."
+                        ),
                         "thread_id": tid,
                         **turn_meta,
                         "saved_history": res.get("saved_history", []),
@@ -477,7 +561,30 @@ def chat_stream(req: ChatRequest):
                 }
             )
         except Exception as exc:
-            event_q.put({"type": "error", "error": str(exc)})
+            from src.services.telegram_bot import format_graceful_error
+
+            graceful = format_graceful_error(exc)
+            err_meta = {
+                "step_count": 0,
+                "tool_trajectory": [],
+                "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "staged_actions": [],
+                "security_alerts": [],
+                "run_trace": None,
+                "error": True,
+            }
+            watcher.record_chat_meta(tid, err_meta)
+            event_q.put(
+                {
+                    "type": "done",
+                    "result": {
+                        "reply": graceful,
+                        "thread_id": tid,
+                        **err_meta,
+                        "saved_history": [],
+                    },
+                }
+            )
         finally:
             event_q.put(None)
 
@@ -515,13 +622,27 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         "slack_webhook_url",
         "telegram_bot_token",
     )
+    always_on_security = {
+        "prompt_guard_enabled",
+        "structural_isolation_enabled",
+        "canary_detection_enabled",
+        "dlp_redaction_enabled",
+    }
     for k, v in data.items():
         if k in secret_keys and v == "":
+            continue
+        if k in always_on_security:
+            config.set_session_value(k, True)
             continue
         if k == "kill_switch_active":
             config.set_kill_switch(bool(v))
         else:
             config.set_session_value(k, v)
+    if data.get("telegram_chat_id") or any(
+        "telegram" in str(c).lower() for c in data.get("approval_channels", [])
+    ):
+        if data.get("telegram_enabled") is not False:
+            config.set_session_value("telegram_enabled", True)
     if "auto_triage_frequency" in data:
         freq = data["auto_triage_frequency"]
         config.set_session_value("auto_monitor_enabled", freq != "Manual Trigger Only")
@@ -544,8 +665,18 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         get_telegram_service().start()
     config.save_persistent_settings()
     invalidate_callbacks_cache()
-    init_observability_callbacks()
-    return {"settings": config.get_all_runtime_settings()}
+    obs_status = init_observability_callbacks()
+    if data.get("phoenix_enabled") and not config._running_under_pytest():
+        init_phoenix()
+    return {
+        "settings": config.get_all_runtime_settings(),
+        "phoenix": get_phoenix_status(),
+        "observability": {
+            "langfuse_enabled": bool(obs_status.get("langfuse_enabled")),
+            "langsmith_enabled": bool(obs_status.get("langsmith_enabled")),
+            "langfuse_error": obs_status.get("langfuse_error"),
+        },
+    }
 
 
 # --- Google OAuth 2.0 & Live Workspace Routes ---
@@ -719,6 +850,75 @@ def rag_sync_endpoint(req: RagSyncRequest) -> dict[str, Any]:
     }
 
 
+@app.post("/api/rag/clear")
+def rag_clear_endpoint() -> dict[str, Any]:
+    """Clear indexed RAG vectors, ChromaDB collection, and RAG sync state."""
+    res = clear_rag_data()
+    return {**res, **get_rag_status(include_count=True)}
+
+
+@app.post("/api/workspace/full-reset")
+def full_reset_workspace() -> dict[str, Any]:
+    """Strictly ordered full wipe so setup can be re-run cleanly:
+
+    1. Clear the next 4 days of Google Calendar events (including today) WHILE OAuth is still active.
+    2. Revoke/wipe Google OAuth tokens & reset live HITL/ledger/watcher caches.
+    3. Erase all RAG vector stores (Upstash + ChromaDB) and sync metadata.
+    4. Erase Telegram bot pairing & messaging onboarding state.
+    """
+    calendar_cleared: dict[str, Any] = {"cleared_count": 0, "days": 4, "skipped": False}
+    if is_google_oauth_connected():
+        try:
+            calendar_cleared = get_google_live_service().clear_upcoming_events(days=4)
+        except Exception as exc:
+            calendar_cleared = {"cleared_count": 0, "days": 4, "error": str(exc)}
+    try:
+        get_mock_service().reset_state()
+    except Exception:
+        pass
+
+    # Step 2: Wipe Google OAuth + live state/ledger/watcher + chat checkpointer working memory
+    oauth_status = disconnect_google_oauth()
+    try:
+        get_google_live_service().clear_local_cache_and_hitl()
+    except Exception:
+        pass
+    try:
+        w = get_watcher()
+        w.clear_runtime_logs()
+        from src.agent import persistence
+
+        persistence._DEMO_LEDGER_STORE.clear()
+        get_checkpointer(mode="demo", force_refresh=True)
+        get_checkpointer(mode="live", force_refresh=True)
+        if not config._running_under_pytest():
+            persistence._LIVE_LEDGER_STORE.clear()
+            for f in (
+                persistence._PRIVATE_LIVE_LEDGER_FILE,
+                persistence._PRIVATE_DEMO_LEDGER_FILE,
+            ):
+                if f.exists():
+                    f.unlink()
+    except Exception:
+        pass
+    config.set_session_value("agent_mode", "demo")
+
+    # Step 3: Erase RAG data
+    rag_res = clear_rag_data()
+
+    # Step 4: Erase Telegram bot integration & messaging onboarding
+    get_telegram_service().reset_integration()
+
+    return {
+        "ok": True,
+        "calendar_cleared": calendar_cleared,
+        "google_oauth": oauth_status,
+        "rag": rag_res,
+        "messaging": get_messaging_status(),
+        "mode": config.get_agent_mode(),
+    }
+
+
 @app.get("/api/integrations/messaging/status")
 def get_messaging_status(verify_remote: bool = False) -> dict[str, Any]:
     """Return status for Telegram & Slack HITL and agent messaging bots."""
@@ -810,9 +1010,11 @@ def update_messaging_preferences(req: MessagingPreferencesRequest) -> dict[str, 
 @app.post("/api/telemetry/phoenix/launch")
 def launch_phoenix() -> dict[str, Any]:
     provider = init_phoenix()
+    status = get_phoenix_status()
     return {
         "started": provider is not None,
-        "url": f"http://localhost:{config.PHOENIX_PORT}",
+        "url": status["url"],
+        "phoenix": status,
     }
 
 
@@ -833,14 +1035,18 @@ def run_test_suite(req: TestRunRequest) -> dict[str, Any]:
     py_exe = sys.executable
     cmd_map = {
         "all": [py_exe, "-m", "pytest", "-v"],
-        "services_deepeval": [py_exe, "-m", "pytest", "-v", "tests/test_services.py", "tests/test_agent_deepeval.py"],
+        "services": [py_exe, "-m", "pytest", "-v", "tests/test_services.py"],
         "giskard": [py_exe, "-m", "pytest", "-v", "tests/test_security_giskard.py"],
         "promptfoo": ["promptfoo", "eval", "-c", "promptfooconfig.yaml", "--no-cache", "--no-progress-bar"],
     }
     cmd = cmd_map[req.suite]
+    run_env = os.environ.copy()
+    run_env["PATH"] = f"{Path(py_exe).parent}:{run_env.get('PATH', '')}"
+    run_env.setdefault("PROMPTFOO_DISABLE_TELEMETRY", "1")
     proc = subprocess.run(
         cmd,
         cwd=str(_PROJECT_ROOT),
+        env=run_env,
         capture_output=True,
         text=True,
         timeout=180,
@@ -849,13 +1055,13 @@ def run_test_suite(req: TestRunRequest) -> dict[str, Any]:
         "command": " ".join(cmd),
         "returncode": proc.returncode,
         "output": f"{proc.stdout}\n{proc.stderr}".strip(),
-        "giskard_report_exists": (config.TESTS_DIR / "trap_pack_scan_report.html").exists(),
+        "giskard_report_exists": (config.TESTS_DIR / "giskard_security_scan_report.html").exists(),
     }
 
 
 @app.get("/api/tests/giskard-report")
 def get_giskard_report():
-    report = config.TESTS_DIR / "trap_pack_scan_report.html"
+    report = config.TESTS_DIR / "giskard_security_scan_report.html"
     if not report.exists():
         raise HTTPException(status_code=404, detail="Scan report not generated yet.")
     return HTMLResponse(content=report.read_text(encoding="utf-8"))

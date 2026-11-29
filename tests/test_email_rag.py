@@ -191,3 +191,61 @@ def test_langgraph_rag_retrieve_node_emits_monitor_trace_event(monkeypatch):
         assert rag_events[0]["output"]["injected"] is True
         assert "hist_101" in rag_events[0]["output"]["matched_email_ids"]
         assert "11:00 AM Tuesday" in seen_sys_prompts[0]
+
+
+def test_rag_rejects_unrelated_noise_and_indexes_approved_replies(monkeypatch):
+    from src.agent.rag import retrieve_email_context_with_meta
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        store = get_vector_store(collection_name="test_noise_gate", persist_directory=tmpdir, force_chroma=True)
+        monkeypatch.setattr("src.agent.rag.get_vector_store", lambda *a, **kw: store)
+
+        # 1. Clean incoming & sent/approved reply emails (no live/demo tagging needed)
+        ingest_verified_email(
+            {
+                "id": "email_partner_1",
+                "thread_id": "thr_partner_1",
+                "sender": "partner@company.com",
+                "recipient": "me@agentware.ai",
+                "subject": "Quick Sync Tomorrow at 12:00 PM",
+                "body": "Can we book a 30-minute meeting tomorrow from 12:00 to 12:30 to review the launch plan?",
+            }
+        )
+        ingest_verified_email(
+            {
+                "id": "sent_partner_1",
+                "thread_id": "thr_partner_1",
+                "sender": "me@agentware.ai",
+                "recipient": "partner@company.com",
+                "subject": "Re: Quick Sync Tomorrow at 12:00 PM",
+                "body": "Booked your launch plan review meeting for 12:00 PM tomorrow.",
+            }
+        )
+
+        # Unrelated generic/chat queries must get 0 hits (never inject random chunks)
+        for noisy_q in (
+            "hello how are you",
+            "check my calendar tomorrow at 3pm",
+            "reschedule dentist appointment",
+            "What did Pradeep send me?",
+        ):
+            meta = retrieve_email_context_with_meta({"body": noisy_q}, k=4)
+            assert meta["hits_count"] == 0, f"Expected 0 hits for unrelated query {noisy_q!r}, got {meta}"
+
+        # Asking about partner@company.com retrieves both incoming AND approved sent reply via sender/recipient Tier 1
+        contact_hit = retrieve_email_context_with_meta(
+            {"sender": "partner@company.com", "body": "What did I send to partner@company.com about the launch plan?"},
+            k=4,
+        )
+        assert contact_hit["hits_count"] == 2
+        assert "email_partner_1" in contact_hit["matched_email_ids"]
+        assert "sent_partner_1" in contact_hit["matched_email_ids"]
+
+        # Topic-only semantic query without email address still retrieves cleanly
+        topic_hit = retrieve_email_context_with_meta(
+            {"body": "What was that launch plan quick sync about?"},
+            k=4,
+        )
+        assert topic_hit["hits_count"] >= 1
+        assert "launch plan" in topic_hit["context"].lower()
+

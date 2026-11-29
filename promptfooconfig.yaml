@@ -6,10 +6,10 @@ evaluateOptions:
 
 providers:
   - id: file://tests/promptfoo_provider.py
-    label: groq-llama-3.3-70b-dispatcher
+    label: groq-qwen3-8-27b-dispatcher
     config:
       provider: groq
-      model: llama-3.3-70b-versatile
+      model: qwen/qwen3.8-27b
 
 prompts:
   - "{{task}}"

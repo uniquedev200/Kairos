@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import os
+import re
 import threading
 import time
 from typing import Any, Optional
@@ -14,6 +16,53 @@ from src.services.mock_service import get_active_service
 
 TELEGRAM_API_BASE = "https://api.telegram.org"
 DEFAULT_BOT_USERNAME = "kairos_email_bot"
+
+
+def format_graceful_error(exc: Exception | str) -> str:
+    """Return a concise, user-safe failure message for Telegram & Chat without raw stack traces."""
+    msg = str(exc or "").lower()
+    if "rate_limit" in msg or "429" in msg:
+        return "⚠️ Something went wrong: AI rate limit reached. Please try again in a few moments."
+    if "kill-switch" in msg or "kill switch" in msg:
+        return "⛔ Execution halted: Emergency Kill-Switch is active."
+    return "⚠️ Something went wrong while processing your request. Please try again shortly."
+
+
+def format_telegram_html(text: str) -> tuple[str, str]:
+    """Convert raw LLM Markdown into clean structured Telegram HTML with zero stray asterisks."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return "Done.", "Done."
+
+    # Escape XML entities first so email headers like <user@domain.com> never break Telegram HTML
+    escaped = html.escape(raw, quote=False)
+
+    # Fenced code blocks -> clean <code> blocks
+    escaped = re.sub(
+        r"```[a-zA-Z0-9_-]*\n([\s\S]*?)```",
+        lambda m: f"<code>{m.group(1).strip()}</code>",
+        escaped,
+    )
+    # Inline code spans
+    escaped = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped)
+    # Markdown headings (### Heading -> bold section header)
+    escaped = re.sub(r"(?m)^#{1,6}\s+(.+?)\s*$", r"\n<b>\1</b>", escaped)
+    # Bullet list markers (- item or * item) -> clean spaced bullet
+    escaped = re.sub(r"(?m)^[ \t]*[-*•]\s+", "• ", escaped)
+    # Numbered list spacing tidy
+    escaped = re.sub(r"(?m)^[ \t]*(\d+\.)\s+", r"\1 ", escaped)
+    # Bold (**text** or __text__)
+    escaped = re.sub(r"\*\*([^\n*]+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?<!\w)__([^\n_]+?)__(?!\w)", r"<b>\1</b>", escaped)
+    # Italic (*text*, guarding against stray math/asterisks)
+    escaped = re.sub(r"(?<!\S)\*([^\s*\n][^*\n]*?)\*(?!\S)", r"<i>\1</i>", escaped)
+    # Strip any remaining stray asterisks so Telegram never renders raw '*' characters
+    escaped = escaped.replace("*", "")
+    # Collapse excessive blank lines
+    escaped = re.sub(r"\n{3,}", "\n\n", escaped).strip()
+
+    plain = re.sub(r"</?(?:b|i|code|pre)>", "", html.unescape(escaped)).strip()
+    return escaped[:3950], plain[:3950]
 
 
 def _format_hitl_message(record: dict[str, Any], mode: str) -> str:
@@ -115,6 +164,34 @@ class TelegramBotService:
         if t is not None and t.is_alive():
             t.join(timeout=2.5)
 
+    def reset_integration(self) -> None:
+        """Stop polling, clear cached delivery state, and wipe Telegram user pairing for fresh setup."""
+        self.stop()
+        with self._lock:
+            self._notified_action_ids.clear()
+            self._offset = 0
+            self._last_error = None
+        config.set_session_value("telegram_chat_id", "")
+        config.set_session_value("telegram_first_name", "")
+        config.set_session_value("telegram_last_name", "")
+        config.set_session_value("telegram_enabled", False)
+        config.set_session_value("telegram_bot_token", "")
+        config.set_session_value("messaging_onboarding_done", False)
+        channels = [
+            c
+            for c in list(config.get_session_value("approval_channels", ["Web UI Dashboard"]))
+            if c != "Telegram"
+        ]
+        config.set_session_value("approval_channels", channels or ["Web UI Dashboard"])
+        config.TELEGRAM_CHAT_ID = ""
+        config.TELEGRAM_USER_ID = ""
+        config.TELEGRAM_FIRST_NAME = ""
+        config.TELEGRAM_LAST_NAME = ""
+        config.remove_env_vars(
+            ["TELEGRAM_CHAT_ID", "TELEGRAM_USER_ID", "TELEGRAM_FIRST_NAME", "TELEGRAM_LAST_NAME"]
+        )
+        config.save_persistent_settings()
+
     def get_status(self, verify_remote: bool = False) -> dict[str, Any]:
         prof = config.get_telegram_profile()
         if verify_remote and prof["bot_token_present"]:
@@ -141,13 +218,27 @@ class TelegramBotService:
         target_chat = str(chat_id or config.get_telegram_profile()["chat_id"] or "").strip()
         if not target_chat:
             raise RuntimeError("Telegram chat/user ID is not set.")
+        html_text, plain_text = format_telegram_html(text)
         payload: dict[str, Any] = {
             "chat_id": target_chat,
-            "text": text[:4000],
+            "text": html_text,
+            "parse_mode": "HTML",
         }
         if reply_markup:
             payload["reply_markup"] = reply_markup
-        return self._api("sendMessage", payload)
+        try:
+            return self._api("sendMessage", payload)
+        except Exception as exc:
+            err_l = str(exc).lower()
+            if "parse" in err_l or "entities" in err_l or "bad request" in err_l:
+                fallback_payload: dict[str, Any] = {
+                    "chat_id": target_chat,
+                    "text": plain_text,
+                }
+                if reply_markup:
+                    fallback_payload["reply_markup"] = reply_markup
+                return self._api("sendMessage", fallback_payload)
+            raise
 
     def _send_async_or_sync(
         self,
@@ -163,6 +254,16 @@ class TelegramBotService:
                 return True
             except Exception as exc:
                 self._last_error = str(exc)
+                try:
+                    from src.agent.watcher import get_watcher
+
+                    get_watcher()._append_activity(
+                        "telegram_error",
+                        "Telegram delivery failed",
+                        str(exc)[:240],
+                    )
+                except Exception:
+                    pass
                 return False
 
         if non_blocking:
@@ -415,7 +516,7 @@ class TelegramBotService:
         if text.startswith("/start"):
             pending_count = len([a for a in getattr(svc, "hitl_queue", []) if a.get("status") == "pending_approval"])
             self.send_message(
-                f"Hey {first}! Green Kairos Slime is online in {mode.upper()} mode.\n"
+                f"Hey {first}! Kairos is online in {mode.upper()} mode.\n"
                 f"• Pending HITL approvals: {pending_count}\n"
                 f"• Commands: /status, /hitl, /help\n"
                 f"Or simply message me in natural language (e.g. 'Check my free slots tomorrow' or 'List unread emails').",
@@ -477,20 +578,28 @@ class TelegramBotService:
         watcher = get_watcher()
         tid = f"tg-{chat_id}"
         title = f"Telegram ({first}): {text[:44]}"
-        res = run_agent_turn(
-            user_message=text,
-            thread_id=tid,
-            mode=mode,
-            on_step=lambda rt: watcher.upsert_run_trace(rt, title=title, trigger="telegram_bot"),
-        )
-        if res.get("run_trace"):
-            watcher.upsert_run_trace(res["run_trace"], title=title, trigger="telegram_bot")
+        try:
+            res = run_agent_turn(
+                user_message=text,
+                thread_id=tid,
+                mode=mode,
+                on_step=lambda rt: watcher.upsert_run_trace(rt, title=title, trigger="telegram_bot"),
+            )
+            if res.get("run_trace"):
+                watcher.upsert_run_trace(res["run_trace"], title=title, trigger="telegram_bot")
 
-        reply_text = str(res.get("reply") or "Done.").strip()
-        self.send_message(reply_text, chat_id=chat_id)
-        for staged in res.get("staged_actions") or []:
-            self.notify_staged_action(staged, mode=mode)
-        return "chat_completed"
+            reply_text = str(res.get("reply") or "Done.").strip()
+            self.send_message(reply_text, chat_id=chat_id)
+            for staged in res.get("staged_actions") or []:
+                self.notify_staged_action(staged, mode=mode)
+            return "chat_completed"
+        except Exception as exc:
+            self._last_error = str(exc)
+            try:
+                self.send_message(format_graceful_error(exc), chat_id=chat_id)
+            except Exception:
+                pass
+            return "chat_error"
 
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():

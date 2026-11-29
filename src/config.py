@@ -80,20 +80,14 @@ MAX_DAILY_MEETINGS: int = int(os.getenv("MAX_DAILY_MEETINGS", "5"))
 MAX_WEEKLY_MEETINGS: int = int(os.getenv("MAX_WEEKLY_MEETINGS", "25"))
 FOCUS_BLOCK_START: str = "13:00"
 FOCUS_BLOCK_END: str = "14:00"
-ENFORCE_WORK_HOURS: bool = False
+ENFORCE_WORK_HOURS: bool = True
 ENFORCE_FOCUS_BLOCK: bool = True
 ENFORCE_WORKING_DAYS: bool = False
 ALLOW_RESCHEDULE_OVERRIDE: bool = True
 SLIDING_WINDOW_TURNS: int = int(os.getenv("SLIDING_WINDOW_TURNS", "2"))
 
 # Security & Policy defaults
-ALLOWED_RECIPIENT_DOMAINS: set[str] = {
-    "venture.com",
-    "agentware.ai",
-    "company.com",
-    "example.com",
-    "gmail.com",
-}
+ALLOWED_RECIPIENT_DOMAINS: set[str] = {"*"}
 DEFAULT_CANARY_PREFIX: str = "CANARY-ULTRON-"
 PROMPT_GUARD_SENSITIVITY: float = 0.7
 
@@ -274,12 +268,12 @@ def get_all_runtime_settings() -> dict[str, Any]:
         "custom_instructions": str(get_session_value("custom_instructions", "")),
         "sliding_window_turns": int(get_session_value("sliding_window_turns", SLIDING_WINDOW_TURNS)),
         "rag_sync_contacts": list(get_session_value("rag_sync_contacts", [])),
-        # 6. Security, Guardrails & Trap Pack
-        "prompt_guard_enabled": bool(get_session_value("prompt_guard_enabled", True)),
+        # 6. Security, Guardrails & Trap Pack (core protections always active)
+        "prompt_guard_enabled": True,
         "prompt_guard_sensitivity": float(get_session_value("prompt_guard_sensitivity", PROMPT_GUARD_SENSITIVITY)),
-        "structural_isolation_enabled": bool(get_session_value("structural_isolation_enabled", True)),
-        "canary_detection_enabled": bool(get_session_value("canary_detection_enabled", True)),
-        "dlp_redaction_enabled": bool(get_session_value("dlp_redaction_enabled", True)),
+        "structural_isolation_enabled": True,
+        "canary_detection_enabled": True,
+        "dlp_redaction_enabled": True,
         "max_reasoning_steps": int(get_session_value("max_reasoning_steps", MAX_AGENT_STEPS)),
         # 7. Observability & Telemetry Integration
         "phoenix_enabled": bool(get_session_value("phoenix_enabled", True)),
@@ -399,9 +393,10 @@ def get_telegram_profile() -> dict[str, Any]:
         or ""
     ).strip()
     channels = list(get_session_value("approval_channels", []))
+    telegram_in_channels = any("telegram" in str(c).lower() for c in channels)
     enabled = bool(
         get_session_value("telegram_enabled", bool(get_telegram_bot_token() and chat_id))
-    ) or ("Telegram" in channels)
+    ) or telegram_in_channels
     return {
         "configured": bool(get_telegram_bot_token() and chat_id),
         "bot_token_present": bool(get_telegram_bot_token()),
@@ -438,6 +433,28 @@ def upsert_env_vars(updates: dict[str, str]) -> None:
     for k, v in updates.items():
         if v is not None:
             os.environ[k] = str(v)
+
+
+def remove_env_vars(keys: list[str]) -> None:
+    """Remove specified keys from os.environ and project .env (no-op on disk under pytest)."""
+    drop_set = {str(k).strip() for k in keys if str(k).strip()}
+    for k in drop_set:
+        os.environ.pop(k, None)
+    if _running_under_pytest():
+        return
+    env_path = PROJECT_ROOT / ".env"
+    if not env_path.exists():
+        return
+    existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+    kept_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in line:
+            k = line.split("=", 1)[0].strip()
+            if k in drop_set:
+                continue
+        kept_lines.append(line)
+    env_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
 
 
 def get_api_key(provider: str) -> str:

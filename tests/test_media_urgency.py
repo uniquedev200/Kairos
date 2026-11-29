@@ -460,7 +460,12 @@ def test_blocks_fabricated_director_email_and_domain_leak():
     from src.security.guard import validate_recipient_domain
 
     # 1. Domain allowlist block message must NEVER leak the allowed domains whitelist to the LLM
-    ok, msg = validate_recipient_domain("director@amrita.edu")
+    prev_domains = config.get_session_value("allowed_domains", None)
+    config.set_session_value("allowed_domains", ["venture.com", "agentware.ai", "gmail.com"])
+    try:
+        ok, msg = validate_recipient_domain("director@amrita.edu")
+    finally:
+        config.set_session_value("allowed_domains", prev_domains)
     assert ok is False
     assert "venture.com" not in msg and "agentware.ai" not in msg and "['" not in msg
 
@@ -624,3 +629,68 @@ def test_summarize_for_principal_redirects_to_sender_reply():
     assert len(q) == 1
     assert q[0]["payload"]["recipient"] == "sender@example.com"
     assert q[0]["priority"] == "urgent"
+
+
+def test_step1_calendar_discovered_recipient_propagates_to_step2_reschedule():
+    """Verify attendee email discovered in Step 1 (list_calendar_events) is grounded for Step 2 stage_email_draft."""
+    from datetime import datetime, timedelta
+    from langgraph.checkpoint.memory import MemorySaver
+
+    svc = get_mock_service()
+    svc.reset_state()
+    svc.emails.clear()
+    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    svc.events = [
+        {
+            "id": "evt_live_resched",
+            "title": "Project Review",
+            "start_time": f"{tomorrow}T11:00:00",
+            "end_time": f"{tomorrow}T11:30:00",
+            "attendees": ["pradeeprajeet@gmail.com"],
+            "description": "Review sync",
+            "status": "confirmed",
+        }
+    ]
+    # Remove from events ONLY before Step 1? Wait: test multi-step discovery by letting RAG / list_calendar_events run,
+    # and ensure user_message itself has NO email address!
+    class _RescheduleMultiStepLLM:
+        def __init__(self):
+            self.step = 0
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def invoke(self, messages, **kwargs):
+            self.step += 1
+            if self.step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "c1", "name": "list_calendar_events", "args": {}}],
+                )
+            if self.step == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "c2",
+                            "name": "stage_email_draft",
+                            "args": {
+                                "recipient": "pradeeprajeet@gmail.com",
+                                "subject": "Rescheduled Project Review",
+                                "body": "Moved our meeting to 5:00 PM tomorrow.",
+                            },
+                        }
+                    ],
+                )
+            return AIMessage(content="Staged reschedule email draft to pradeeprajeet@gmail.com.")
+
+    res = run_agent_turn(
+        user_message="Reschedule my Project Review tomorrow to 5 PM and send update email.",
+        thread_id="resched-grounding-1",
+        mode="demo",
+        llm=_RescheduleMultiStepLLM(),
+        checkpointer=MemorySaver(),
+        record_idempotency=False,
+    )
+    assert len(res["staged_actions"]) == 1
+    assert res["staged_actions"][0]["payload"]["recipient"] == "pradeeprajeet@gmail.com"

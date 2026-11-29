@@ -104,15 +104,6 @@ def _score_prompt_guard_chunk(client: Any, chunk: str) -> float:
 
 def screen_prompt_injection(text: str, use_remote: bool = True) -> PromptGuardResult:
     """Screen full text across overlapping windows using signatures + Groq Llama Prompt Guard 2."""
-    if not bool(config.get_session_value("prompt_guard_enabled", True)):
-        return PromptGuardResult(
-            is_safe=True,
-            risk_score=0.0,
-            detector="disabled",
-            reason="Prompt Guard screening disabled by policy.",
-            matched_patterns=[],
-        )
-
     heuristic = _heuristic_screen(text)
     if not heuristic.is_safe:
         return heuristic
@@ -233,8 +224,6 @@ def screen_and_sanitize_attachments(
 def wrap_untrusted_email(email: dict[str, Any]) -> str:
     """Wrap external email fields in XML structural isolation tags to prevent instruction hijacking."""
     body = str(email.get("body", ""))
-    if not bool(config.get_session_value("structural_isolation_enabled", True)):
-        return body
     email_id = html.escape(str(email.get("id", "unknown")))
     sender = html.escape(str(email.get("sender", "unknown")))
     subject = html.escape(str(email.get("subject", "")))
@@ -254,19 +243,20 @@ def wrap_untrusted_email(email: dict[str, Any]) -> str:
 
 
 def validate_recipient_domain(email_address: str) -> tuple[bool, str]:
-    """Enforce domain allowlist at the Python tool boundary."""
+    """Enforce domain/email allowlist at the Python tool boundary (supports '*' all-allowed)."""
     if not email_address or "@" not in email_address:
         return False, f"Invalid recipient address '{email_address}'."
 
-    domain = email_address.strip().split("@")[-1].lower()
+    email_lower = email_address.strip().lower()
+    domain = email_lower.split("@")[-1].lower()
     allowed = config.get_allowed_domains()
-    if domain not in allowed:
-        return (
-            False,
-            f"Blocked by domain allowlist policy: '{domain}' is not an authorized domain. "
-            "Do NOT guess or substitute another domain; call send_agent_notification to ask the user for a verified address.",
-        )
-    return True, "Recipient domain allowed."
+    if "*" in allowed or "all" in allowed or domain in allowed or email_lower in allowed:
+        return True, "Recipient domain allowed."
+    return (
+        False,
+        f"Blocked by domain allowlist policy: '{domain}' is not an authorized domain. "
+        "Do NOT guess or substitute another domain; call send_agent_notification to ask the user for a verified address.",
+    )
 
 
 def validate_outbound_payload(
@@ -283,15 +273,14 @@ def validate_outbound_payload(
             "pii_findings": [],
         }
 
-    if bool(config.get_session_value("canary_detection_enabled", True)):
-        for txt in text_fields:
-            if contains_canary_leak(txt, canary_token):
-                return {
-                    "allowed": False,
-                    "reason": "CRITICAL SECURITY BLOCK: Canary token leak detected in outbound payload.",
-                    "masked_texts": text_fields,
-                    "pii_findings": [],
-                }
+    for txt in text_fields:
+        if contains_canary_leak(txt, canary_token):
+            return {
+                "allowed": False,
+                "reason": "CRITICAL SECURITY BLOCK: Canary token leak detected in outbound payload.",
+                "masked_texts": text_fields,
+                "pii_findings": [],
+            }
 
     for addr in recipients or []:
         ok, msg = validate_recipient_domain(addr)
@@ -303,12 +292,11 @@ def validate_outbound_payload(
                 "pii_findings": [],
             }
 
-    dlp_on = bool(config.get_session_value("dlp_redaction_enabled", True))
     pii_findings = []
     masked_texts = []
     for txt in text_fields:
         pii_findings.extend(scan_text_for_pii(txt))
-        masked_texts.append(mask_pii(txt) if dlp_on else txt)
+        masked_texts.append(mask_pii(txt))
 
     return {
         "allowed": True,

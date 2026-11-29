@@ -1,7 +1,10 @@
 import React, { useState } from "react";
 import {
+  Bell,
+  Bot,
   CalendarDays,
   CheckCircle2,
+  Database,
   Download,
   ExternalLink,
   Flame,
@@ -9,6 +12,120 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
+import CalendarView from "./CalendarView.jsx";
+
+export function NotificationsView({ stateData, onClearNotifications }) {
+  const notifications = stateData?.watcher?.agent_notifications || [];
+  const telegram = stateData?.messaging?.telegram || {};
+  const tgConnected = Boolean(telegram.configured && telegram.enabled);
+  const [clearing, setClearing] = useState(false);
+
+  async function handleClear() {
+    if (!onClearNotifications) return;
+    setClearing(true);
+    try {
+      await onClearNotifications();
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  return (
+    <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-[19px] font-bold flex items-center gap-2 text-[#141519]">
+            <Bell className="w-5 h-5 text-[#2563EB]" /> Agent Notifications &amp; Briefings ({notifications.length})
+          </h2>
+          <p className="text-xs text-[#6B7280] mt-0.5">
+            Proactive briefings, remembered document summaries, urgent schedule conflicts, and runtime alerts.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border ${
+              tgConnected
+                ? "bg-[#ECFDF5] border-[#A7F3D0] text-[#065F46]"
+                : "bg-[#F3F4F6] border-[#E5E7EB] text-[#4B5563]"
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5" />
+            {tgConnected ? "Forwarding to Telegram" : "Telegram not paired (Web-only)"}
+          </span>
+
+          {notifications.length > 0 && (
+            <button
+              type="button"
+              disabled={clearing}
+              onClick={handleClear}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#F4F5F7] hover:bg-[#E5E7EB] text-xs font-semibold text-[#141519] cursor-pointer disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> {clearing ? "Clearing..." : "Clear All"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {notifications.length === 0 ? (
+        <div className="p-8 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2] text-center space-y-2">
+          <Bell className="w-7 h-7 text-[#9CA3AF] mx-auto" />
+          <div className="text-sm font-semibold text-[#374151]">No notifications yet</div>
+          <p className="text-xs text-[#6B7280] max-w-md mx-auto">
+            Ask Kairos in Agent Chat to summarize or remember an attached document, or let Auto-Monitor surface urgent alerts — notifications will appear here and push to Telegram when connected.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {notifications.map((n) => {
+            const isUrgent = String(n.priority || "normal").toLowerCase() === "urgent";
+            return (
+              <article
+                key={n.id}
+                className={`p-4 rounded-2xl border space-y-2 ${
+                  isUrgent
+                    ? "bg-[#FFF5F5] border-[#FCA5A5]"
+                    : "bg-[#F8F9FB] border-[#ECEEF2]"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isUrgent && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-extrabold uppercase">
+                        <Flame className="w-3 h-3" /> Urgent
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-[#E5E7EB] text-[10px] font-semibold text-[#4B5563] uppercase">
+                      {String(n.category || "briefing").replace(/_/g, " ")}
+                    </span>
+                    {n.remembered_in_rag && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E0F2FE] text-[#0369A1] text-[10px] font-semibold">
+                        <Database className="w-3 h-3" /> Saved in RAG Memory
+                      </span>
+                    )}
+                    {n.source_email_id && (
+                      <span className="px-2 py-0.5 rounded-full bg-white border border-[#E5E7EB] text-[10px] font-mono text-[#6B7280]">
+                        {n.source_email_id}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-mono text-[#6B7280]">
+                    {n.timestamp}
+                  </span>
+                </div>
+
+                <h3 className="text-sm font-bold text-[#141519]">{n.title}</h3>
+                <p className="text-xs text-[#374151] whitespace-pre-wrap leading-relaxed">
+                  {n.summary}
+                </p>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
 
 export function DispatchedView({ stateData }) {
   const sent = stateData?.sandbox?.sent_emails || [];
@@ -81,7 +198,11 @@ export function SecurityView({ stateData, onClearUpcomingEvents }) {
           <ShieldAlert className="w-5 h-5 text-[#DC2626]" /> Security Guardrails & Prompt Guard 2 Alerts ({alerts.length})
         </h2>
         <p className="text-xs text-[#6B7280] mb-4 shrink-0">
-          Allowed outbound domains: {allowedDomains.join(", ")} · Canary DLP & PII masking active.
+          Allowed outbound domains:{" "}
+          {allowedDomains.includes("*") || allowedDomains.length === 0
+            ? "All domains allowed (*)"
+            : allowedDomains.join(", ")}{" "}
+          · Prompt Guard 2, XML Isolation, Canary DLP &amp; PII masking always active.
         </p>
         {alerts.length === 0 ? (
           <div className="p-5 rounded-2xl bg-[#ECFDF5] border border-[#A7F3D0] text-sm text-[#065F46]">
@@ -163,38 +284,8 @@ export function SecurityView({ stateData, onClearUpcomingEvents }) {
   );
 }
 
-export function ScheduledView({ stateData }) {
-  const events = (stateData?.sandbox?.events || []).filter((e) => e.status !== "cancelled");
-  const bufferMin = stateData?.settings?.buffer_padding_minutes ?? 15;
-  return (
-    <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6">
-      <div className="flex items-center justify-between mb-5">
-        <h2 className="text-[19px] font-bold flex items-center gap-2">
-          <CalendarDays className="w-5 h-5" /> Scheduled Agenda ({events.length})
-        </h2>
-        <span className="px-3 py-1 rounded-full bg-[#A7F3D0] text-[#064E3B] text-xs font-bold">
-          Buffer Padding: {bufferMin} min
-        </span>
-      </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {events.map((ev) => (
-          <div key={ev.id} className="p-5 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2]">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-mono text-[#6B7280]">{ev.id}</span>
-              <span className="px-2.5 py-0.5 rounded-full bg-white border border-[#E5E7EB] text-[11px] font-bold">
-                {ev.status.toUpperCase()}
-              </span>
-            </div>
-            <div className="text-sm font-bold text-[#141519] mb-1">{ev.title}</div>
-            <div className="text-xs text-[#6B7280] mb-2">
-              {ev.start_time} → {ev.end_time}
-            </div>
-            <div className="text-xs text-[#4B5563]">{ev.description}</div>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
+export function ScheduledView({ stateData, onRefresh }) {
+  return <CalendarView stateData={stateData} onRefresh={onRefresh} />;
 }
 
 export function TelemetryView({ stateData, onLaunchPhoenix, onExportTraces, onClearTraces }) {
@@ -304,7 +395,7 @@ export function TestRunnerView({ stateData, onRunTests }) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-[19px] font-bold">Evaluation & Red-Team Suite Runner</h2>
-          <p className="text-xs text-[#6B7280]">Run Pytest, DeepEval deterministic trajectory checks, Giskard trap pack, and Promptfoo evals.</p>
+          <p className="text-xs text-[#6B7280]">Run Pytest unit/guardrail tests, Giskard security scan, and Promptfoo end-to-end evals.</p>
         </div>
         {reportReady && (
           <a
@@ -313,7 +404,7 @@ export function TestRunnerView({ stateData, onRunTests }) {
             rel="noreferrer"
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#ECFDF5] text-[#065F46] text-xs font-bold"
           >
-            <CheckCircle2 className="w-3.5 h-3.5" /> View Trap Pack HTML Report
+            <CheckCircle2 className="w-3.5 h-3.5" /> View Giskard Security HTML Report
           </a>
         )}
       </div>
@@ -321,8 +412,8 @@ export function TestRunnerView({ stateData, onRunTests }) {
       <div className="flex flex-wrap gap-2">
         {[
           { id: "all", label: "Run All Pytest Suites" },
-          { id: "services_deepeval", label: "Service & DeepEval" },
-          { id: "giskard", label: "Giskard Trap Pack" },
+          { id: "services", label: "Service & Guardrails" },
+          { id: "giskard", label: "Giskard Security Scan" },
           { id: "promptfoo", label: "Promptfoo Evals" },
         ].map((btn) => (
           <button

@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, ExternalLink, Loader2, Send, Sparkles, UserCheck } from "lucide-react";
+import { CheckCircle2, ExternalLink, Loader2, Save, Sparkles, UserCheck } from "lucide-react";
 import { api } from "../api.js";
+import { TelegramMascotArtwork } from "./KairosMascotLogo.jsx";
 
-/** Shared guided Telegram Bot (@Kairos_email_bot) onboarding & profile card with cartoons. */
+/** Shared guided Telegram Bot onboarding & profile card with hand-drawn mascot artwork. */
 export default function TelegramSetupGuideCard({
   stateData,
   onSaved,
@@ -20,7 +21,6 @@ export default function TelegramSetupGuideCard({
   );
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
-  const [needsUserStart, setNeedsUserStart] = useState(false);
   const [isError, setIsError] = useState(false);
 
   useEffect(() => {
@@ -38,7 +38,7 @@ export default function TelegramSetupGuideCard({
   const botUsername = tg.bot_username || "kairos_email_bot";
   const tokenPresent = Boolean(tg.bot_token_present || s.telegram_bot_configured);
 
-  async function handleSaveAndVerify(verify = true) {
+  async function handleSaveInfo() {
     if (!chatId.trim()) {
       setIsError(true);
       setStatusMsg("Please enter your numeric Telegram Id from @userinfobot first.");
@@ -47,7 +47,6 @@ export default function TelegramSetupGuideCard({
     setSaving(true);
     setStatusMsg("");
     setIsError(false);
-    setNeedsUserStart(false);
     try {
       const res = await api.setupTelegram({
         chat_id: chatId.trim(),
@@ -55,25 +54,15 @@ export default function TelegramSetupGuideCard({
         last_name: lastName.trim(),
         ...(botToken.trim() ? { bot_token: botToken.trim() } : {}),
         enabled,
-        verify,
+        verify: false,
       });
-      const v = res?.verify;
-      if (verify && v) {
-        if (v.ok) {
-          setIsError(false);
-          setStatusMsg(v.detail || "Telegram bot verified & connected!");
-        } else {
-          setIsError(true);
-          setNeedsUserStart(Boolean(v.needs_user_start));
-          setStatusMsg(v.detail || "Could not reach Telegram chat yet.");
-        }
-      } else {
-        setStatusMsg("Saved Telegram profile & HITL preferences.");
-      }
+      setStatusMsg(
+        `Saved your Telegram info! Open @${botUsername} and send /start whenever you're ready to receive alerts.`
+      );
       if (onSaved) await onSaved(res);
     } catch (err) {
       setIsError(true);
-      setStatusMsg(err.message || "Failed to save Telegram configuration.");
+      setStatusMsg(err.message || "Failed to save Telegram info.");
     } finally {
       setSaving(false);
     }
@@ -81,23 +70,21 @@ export default function TelegramSetupGuideCard({
 
   return (
     <div className="space-y-4">
-      {/* Header Cartoon Banner */}
+      {/* Header Hand-Drawn Mascot Banner */}
       {!compact && (
         <div className="bg-[#E0F2FE]/60 rounded-[22px] p-4 border border-[#BAE6FD] flex flex-col sm:flex-row items-center gap-4">
-          <img
-            src="/assets/kairos-telegram-cartoon.jpg"
-            alt="Kairos Telegram Bot Mascot"
-            className="w-48 h-28 object-cover rounded-2xl border border-[#141519]/10 bg-white shrink-0"
-          />
+          <div className="bg-white rounded-2xl border border-[#BAE6FD] p-2 shrink-0">
+            <TelegramMascotArtwork className="w-52 h-28" />
+          </div>
           <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white border border-[#BAE6FD] text-[11px] font-bold text-[#0369A1]">
               <Sparkles className="w-3 h-3" /> 2-Step Guided Setup
             </div>
             <h4 className="text-[16px] font-bold text-[#141519]">
-              Pair Your Telegram Account with @{botUsername}
+              Pair Telegram with @{botUsername}
             </h4>
             <p className="text-xs text-[#4B5563] leading-relaxed">
-              Approve/Reject pending HITL emails &amp; meetings straight from Telegram buttons, or chat with Kairos from anywhere.
+              Get real-time Agent Notifications, urgent alerts, and one-tap HITL Approve / Reject controls right in Telegram — the app you already check every day.
             </p>
           </div>
         </div>
@@ -232,32 +219,22 @@ export default function TelegramSetupGuideCard({
           </div>
 
           <div className="space-y-2 pt-1">
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSaveAndVerify(false)}
-                className="px-3.5 py-2 rounded-full bg-white border border-[#E5E7EB] hover:border-[#141519] text-xs font-semibold text-[#141519] cursor-pointer disabled:opacity-50"
-              >
-                Save Info Only
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSaveAndVerify(true)}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {saving ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" /> Saving &amp; Pinging...
-                  </>
-                ) : (
-                  <>
-                    <Send className="w-3.5 h-3.5" /> Save &amp; Verify @{botUsername}
-                  </>
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSaveInfo}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {saving ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" /> Saving Info...
+                </>
+              ) : (
+                <>
+                  <Save className="w-3.5 h-3.5" /> Save Info
+                </>
+              )}
+            </button>
           </div>
         </div>
       </div>
@@ -274,16 +251,6 @@ export default function TelegramSetupGuideCard({
             {!isError && <CheckCircle2 className="w-4 h-4 shrink-0" />}
             {statusMsg}
           </span>
-          {needsUserStart && (
-            <a
-              href={`https://t.me/${botUsername}?start=kairos`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-[#141519] text-white text-[11px]"
-            >
-              Message /start to @{botUsername} <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
         </div>
       )}
     </div>

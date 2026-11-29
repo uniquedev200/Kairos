@@ -26,7 +26,11 @@ _LEDGER_HYDRATED_URL: Optional[str] = None
 _PRIVATE_LIVE_LEDGER_FILE = (
     __import__("pathlib").Path.home() / ".config" / "kairos" / "live_ledger.json"
 )
+_PRIVATE_DEMO_LEDGER_FILE = (
+    __import__("pathlib").Path.home() / ".config" / "kairos" / "demo_ledger.json"
+)
 _LIVE_FILE_LOADED: bool = False
+_DEMO_FILE_LOADED: bool = False
 _DEMO_FIXTURE_EMAIL_IDS: set[str] = {"email_001", "email_002", "email_003", "email_004"}
 _DEMO_FIXTURE_SENDERS: tuple[str, ...] = (
     "alex.investor@venture.com",
@@ -42,19 +46,29 @@ def _is_seeded_demo_record(email_id: str, summary: str = "") -> bool:
     return any(s in low for s in _DEMO_FIXTURE_SENDERS)
 
 
-def _load_live_ledger_file(ledger_file: Optional[Any] = None) -> None:
-    global _LIVE_FILE_LOADED
+def _load_ledger_file(mode: str = "live", ledger_file: Optional[Any] = None) -> None:
+    global _LIVE_FILE_LOADED, _DEMO_FILE_LOADED
     from pathlib import Path
 
+    is_live = mode == "live"
     if ledger_file is None and config._running_under_pytest():
+        if is_live:
+            _LIVE_FILE_LOADED = True
+        else:
+            _DEMO_FILE_LOADED = True
+        return
+    default_file = _PRIVATE_LIVE_LEDGER_FILE if is_live else _PRIVATE_DEMO_LEDGER_FILE
+    target = Path(ledger_file) if ledger_file else default_file
+    already_loaded = _LIVE_FILE_LOADED if is_live else _DEMO_FILE_LOADED
+    if already_loaded and ledger_file is None:
+        return
+    if is_live:
         _LIVE_FILE_LOADED = True
-        return
-    target = Path(ledger_file) if ledger_file else _PRIVATE_LIVE_LEDGER_FILE
-    if _LIVE_FILE_LOADED and ledger_file is None:
-        return
-    _LIVE_FILE_LOADED = True
+    else:
+        _DEMO_FILE_LOADED = True
     if not target.exists():
         return
+    store = _LIVE_LEDGER_STORE if is_live else _DEMO_LEDGER_STORE
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
@@ -64,26 +78,37 @@ def _load_live_ledger_file(ledger_file: Optional[Any] = None) -> None:
                     if _is_seeded_demo_record(str(eid), rec.get("summary", "")):
                         cleaned = True
                         continue
-                    _LIVE_LEDGER_STORE.setdefault(eid, rec)
+                    store.setdefault(eid, rec)
             if cleaned and ledger_file is None:
-                _save_live_ledger_file()
+                _save_ledger_file(mode=mode)
     except Exception:
         pass
 
 
-def _save_live_ledger_file(ledger_file: Optional[Any] = None) -> None:
+def _save_ledger_file(mode: str = "live", ledger_file: Optional[Any] = None) -> None:
     import os
     from pathlib import Path
 
+    is_live = mode == "live"
     if ledger_file is None and config._running_under_pytest():
         return
-    target = Path(ledger_file) if ledger_file else _PRIVATE_LIVE_LEDGER_FILE
+    default_file = _PRIVATE_LIVE_LEDGER_FILE if is_live else _PRIVATE_DEMO_LEDGER_FILE
+    target = Path(ledger_file) if ledger_file else default_file
+    store = _LIVE_LEDGER_STORE if is_live else _DEMO_LEDGER_STORE
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(_LIVE_LEDGER_STORE, indent=2), encoding="utf-8")
+        target.write_text(json.dumps(store, indent=2), encoding="utf-8")
         os.chmod(target, 0o600)
     except Exception:
         pass
+
+
+def _load_live_ledger_file(ledger_file: Optional[Any] = None) -> None:
+    _load_ledger_file(mode="live", ledger_file=ledger_file)
+
+
+def _save_live_ledger_file(ledger_file: Optional[Any] = None) -> None:
+    _save_ledger_file(mode="live", ledger_file=ledger_file)
 
 
 class _PostgresSyncWorker:
@@ -333,11 +358,13 @@ class PostgresIdempotencyLedger:
         )
         if self.mode == "live":
             with _LEDGER_LOCK:
-                _load_live_ledger_file()
+                _load_ledger_file(mode="live")
             self.backend = "postgres_post_end_queue" if has_pg else "local_persistent + memory"
             self._hydrate_once_async()
         else:
-            self.backend = "memory"
+            with _LEDGER_LOCK:
+                _load_ledger_file(mode="demo")
+            self.backend = "local_persistent + memory"
 
     def _active_store(self) -> dict[str, dict[str, Any]]:
         return _LIVE_LEDGER_STORE if self.mode == "live" else _DEMO_LEDGER_STORE
@@ -424,8 +451,7 @@ class PostgresIdempotencyLedger:
         }
         with _LEDGER_LOCK:
             self._active_store()[email_id] = rec
-            if self.mode == "live":
-                _save_live_ledger_file()
+            _save_ledger_file(mode=self.mode)
         if (
             self.mode == "live"
             and self.db_url
@@ -452,8 +478,7 @@ class PostgresIdempotencyLedger:
         """Clear active mode ledger (Live also clears persistent file/DB if requested explicitly)."""
         with _LEDGER_LOCK:
             self._active_store().clear()
-            if self.mode == "live":
-                _save_live_ledger_file()
+            _save_ledger_file(mode=self.mode)
         if (
             self.mode == "live"
             and self.db_url

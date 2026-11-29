@@ -147,3 +147,121 @@ def test_telegram_chat_routing_and_setup_endpoints(monkeypatch):
     assert r_skip.status_code == 200
     assert r_skip.json()["messaging"]["slack"]["enabled"] is True
     assert r_skip.json()["messaging"]["onboarding_done"] is True
+
+
+def test_telegram_html_formatting_strips_asterisks_and_handles_graceful_errors(monkeypatch):
+    from src.services.telegram_bot import format_telegram_html
+
+    # 1. Markdown asterisks/headings are cleanly converted to structured HTML with zero stray '*'
+    html_out, plain_out = format_telegram_html(
+        "### Meeting Rescheduled\n"
+        "* **Time**: Tomorrow at *5:00 PM*\n"
+        "* **Participant**: `pradeep_rajeet@gmail.com`\n"
+        "- Status: Pending HITL"
+    )
+    assert "*" not in html_out
+    assert "*" not in plain_out
+    assert "<b>Meeting Rescheduled</b>" in html_out
+    assert "<b>Time</b>:" in html_out
+    assert "• <b>Participant</b>: <code>pradeep_rajeet@gmail.com</code>" in html_out
+    assert "pradeep_rajeet@gmail.com" in html_out
+
+    # 2. Telegram chat gracefully replies with 'Something went wrong' instead of crashing
+    config.set_session_value("telegram_chat_id", "6817651844")
+    config.set_session_value("telegram_enabled", True)
+    config.set_session_value("telegram_bot_token", "dummy-test-token")
+    tg = TelegramBotService()
+    sent_payloads: list[dict] = []
+    monkeypatch.setattr(tg, "_api", lambda method, payload=None, token=None: sent_payloads.append(dict(payload or {})) or {"message_id": 1})
+    monkeypatch.setattr(
+        "src.agent.graph.run_agent_turn",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("upstream model failure")),
+    )
+    res_status = tg.handle_update(
+        {"message": {"text": "Reschedule my meeting", "chat": {"id": 6817651844}, "from": {"id": 6817651844, "first_name": "Suraj"}}}
+    )
+    assert res_status == "chat_error"
+    assert any("Something went wrong" in str(p.get("text", "")) for p in sent_payloads)
+
+    # 3. Web Agent Chat (/api/chat and /api/chat/stream) also return graceful 'Something went wrong' replies
+    import src.server as server_mod
+
+    monkeypatch.setattr(
+        server_mod,
+        "run_agent_turn",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("upstream model failure")),
+    )
+    client = TestClient(server_mod.app)
+    r_chat = client.post("/api/chat", json={"message": "Hi", "thread_id": "err-chat-1"})
+    assert r_chat.status_code == 200
+    assert "Something went wrong" in r_chat.json()["reply"]
+    assert r_chat.json().get("error") is True
+
+
+def test_full_workspace_reset_executes_in_order(monkeypatch):
+    import src.server as server_mod
+
+    call_order: list[str] = []
+
+    class _FakeLiveCal:
+        def clear_upcoming_events(self, days: int = 4):
+            call_order.append(f"clear_calendar:{days}")
+            return {"cleared_count": 3, "deleted_ids": ["e1", "e2", "e3"], "days": days}
+
+        def clear_local_cache_and_hitl(self):
+            call_order.append("clear_live_cache")
+
+    def _fake_disconnect():
+        call_order.append("disconnect_oauth")
+        return {"connected": False, "configured": True, "email": None}
+
+    def _fake_clear_rag():
+        call_order.append("clear_rag")
+        return {"cleared": True, "upstash_cleared": True, "chroma_cleared": True}
+
+    config.set_session_value("telegram_chat_id", "6817651844")
+    config.set_session_value("telegram_first_name", "Suraj")
+    config.set_session_value("telegram_enabled", True)
+    config.set_session_value("messaging_onboarding_done", True)
+    config.set_session_value("rag_sync_contacts", ["pradeeprajeet@gmail.com"])
+    config.set_session_value("agent_mode", "live")
+
+    monkeypatch.setattr(server_mod, "is_google_oauth_connected", lambda: True)
+    monkeypatch.setattr(server_mod, "get_google_live_service", lambda: _FakeLiveCal())
+    monkeypatch.setattr(server_mod, "disconnect_google_oauth", _fake_disconnect)
+    monkeypatch.setattr(server_mod, "clear_rag_data", _fake_clear_rag)
+
+    # Also populate Demo Sandbox mailbox, sent emails, HITL queue, and >4-day calendar events
+    mock_svc = get_mock_service()
+    mock_svc.reset_state()
+    mock_svc.inject_email("sender@company.com", "Demo Subject", "Demo body")
+    mock_svc.create_event(
+        title="Demo Future Event",
+        start_time=(datetime.now() + timedelta(days=10)).strftime("%Y-%m-%dT10:00:00"),
+        end_time=(datetime.now() + timedelta(days=10)).strftime("%Y-%m-%dT10:30:00"),
+    )
+    mock_svc.stage_email_draft("sender@company.com", "Re: Demo", "Reply", thread_id="t1")
+
+    client = TestClient(server_mod.app)
+    resp = client.post("/api/workspace/full-reset")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["calendar_cleared"]["cleared_count"] == 3
+    assert body["rag"]["cleared"] is True
+    assert body["messaging"]["telegram"]["configured"] is False
+    assert body["messaging"]["telegram"]["enabled"] is False
+    assert body["messaging"]["onboarding_done"] is False
+    assert body["mode"] == "demo"
+
+    # Demo Sandbox emails, sent emails, drafts, HITL queue, and calendar events must also be wiped
+    demo_snap = mock_svc.get_state_snapshot()
+    assert demo_snap["emails"] == []
+    assert demo_snap["events"] == []
+    assert demo_snap["drafts"] == []
+    assert demo_snap["sent_emails"] == []
+    assert demo_snap["hitl_queue"] == []
+
+    # Strict invariant: 4-day Google Calendar wipe MUST happen BEFORE OAuth revocation!
+    assert call_order.index("clear_calendar:4") < call_order.index("disconnect_oauth")
+    assert "clear_rag" in call_order

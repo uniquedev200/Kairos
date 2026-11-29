@@ -2,6 +2,7 @@ import React from "react";
 import {
   Activity,
   ArrowLeft,
+  Bell,
   CalendarDays,
   CheckCircle2,
   Inbox,
@@ -32,6 +33,8 @@ export default function Sidebar({
   const pendingHitl = (sandbox.hitl_queue || []).filter(
     (a) => a.status === "pending_approval"
   ).length;
+  const notifCount = (watcher.agent_notifications || []).length;
+  const unreadDemoMail = (sandbox.emails || []).filter((e) => e.is_unread).length;
   const scheduledEvents = (sandbox.events || []).filter(
     (e) => e.status !== "cancelled"
   ).length;
@@ -42,8 +45,22 @@ export default function Sidebar({
 
   const allNavItems = [
     { id: "overview", label: "Dashboard", icon: LayoutGrid },
-    { id: "compose", label: "Compose Email", icon: MailPlus, demoOnly: true },
+    {
+      id: "compose",
+      label: "Mailbox",
+      icon: MailPlus,
+      badge: unreadDemoMail > 0 ? unreadDemoMail : null,
+      badgeClass: "bg-[#E8F0FE] text-[#174EA6]",
+      demoOnly: true,
+    },
     { id: "chat", label: "Agent Chat", icon: MessageSquare },
+    {
+      id: "notifications",
+      label: "Notifications",
+      icon: Bell,
+      badge: notifCount > 0 ? notifCount : null,
+      badgeClass: "bg-[#DBEAFE] text-[#1D4ED8]",
+    },
     {
       id: "hitl",
       label: "HITL Queue",
@@ -54,11 +71,10 @@ export default function Sidebar({
     { id: "dispatched", label: "Dispatched", icon: CheckCircle2 },
     {
       id: "scheduled",
-      label: "Scheduled",
+      label: "Calendar",
       icon: CalendarDays,
       badge: scheduledEvents,
       badgeClass: "bg-[#A7F3D0] text-[#064E3B]",
-      demoOnly: true,
     },
     {
       id: "security",

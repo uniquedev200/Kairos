@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
 import time
 from datetime import datetime
 from typing import Any, Optional
+
+_LIVE_NODE_EVENT_CB: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "_LIVE_NODE_EVENT_CB", default=None
+)
 
 MUTATING_TOOLS: set[str] = {
     "stage_calendar_event",
@@ -21,6 +26,19 @@ _ACTION_CLAIM_RE = re.compile(
     r"(?i)\b(?:i(?:'ve|\s+have)\s+|already\s+|now\s+|successfully\s+|event\s+has\s+been\s+|draft\s+has\s+been\s+|meeting\s+has\s+been\s+)"
     r"(?:staged|scheduled|booked|drafted|rebooked|rescheduled|cancelled|canceled|sent)\b"
 )
+_CALENDAR_QUERY_RE = re.compile(
+    r"(?i)\b(?:calendar|events?|scheduled?|schedule|meetings?|agenda|free\s+slots?|busy|availability)\b"
+)
+_CALENDAR_READ_TOOLS: set[str] = {"list_calendar_events", "check_calendar_availability"}
+_EMAIL_QUERY_RE = re.compile(
+    r"(?i)\b(?:emails?|inbox|sent|mails?|messages?|received|email\s+history|threads?)\b"
+)
+_EMAIL_READ_TOOLS: set[str] = {
+    "fetch_unread_emails",
+    "get_email_details",
+    "query_email_history_tool",
+    "read_email_attachments",
+}
 
 
 def parse_rate_limit_retry_seconds(err_str: str) -> Optional[float]:
@@ -42,11 +60,51 @@ def parse_rate_limit_retry_seconds(err_str: str) -> Optional[float]:
     return total if total > 0 else None
 
 
-def _detect_unexecuted_action_claim(text: str, trajectory: list[str]) -> bool:
+def _detect_unexecuted_action_claim(
+    text: str,
+    trajectory: list[str],
+    user_text: str = "",
+    has_current_email: bool = False,
+) -> bool:
     """Return True if the model claimed a booking/draft/cancellation happened with zero mutating tools run."""
     if not text or any(t in MUTATING_TOOLS for t in trajectory):
         return False
+    # Do not flag summaries of historical/unread emails when a read tool ran on a read-only question
+    if not has_current_email and trajectory:
+        q = str(user_text or "")
+        if not re.search(r"(?i)\b(?:book|schedule|reschedul\w*|cancel|draft|send|reply|stage|apolog\w*)\b", q):
+            return False
     return bool(_ACTION_CLAIM_RE.search(text))
+
+
+def _detect_ungrounded_read_query(
+    user_text: str,
+    resp_text: str,
+    trajectory: list[str],
+    pattern: re.Pattern[str],
+    required_tools: set[str],
+    has_current_email: bool = False,
+) -> bool:
+    """Return True if a calendar or email question was answered without calling its read tools."""
+    if (
+        not resp_text
+        or has_current_email
+        or any(t in required_tools for t in trajectory)
+        or any(t in MUTATING_TOOLS for t in trajectory)
+    ):
+        return False
+    q = str(user_text or "")
+    if not pattern.search(q):
+        return False
+    if re.search(r"(?i)\b(?:hitl|approval\s+queue|pending\s+actions?)\b", q):
+        return False
+    # If the user asked for an action (e.g. reschedule/send email) rather than inspecting history, don't hijack
+    if re.search(r"(?i)\b(?:reschedul\w*|book|schedule\b|cancel|draft|send|reply|apolog\w*)\b", q) and not re.search(
+        r"(?i)\b(?:received|history|all\s+the\s+emails|recent\s+emails|unread\s+emails|what\s+(?:events|emails)\b|events\s+scheduled)\b",
+        q,
+    ):
+        return False
+    return True
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
@@ -102,8 +160,8 @@ def build_llm(
             model=resolved_model,
             api_key=resolved_key or None,
             temperature=temperature,
-            timeout=25.0,
-            max_retries=1,
+            timeout=15.0,
+            max_retries=0,
         )
     elif resolved_provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
@@ -112,8 +170,8 @@ def build_llm(
             model=resolved_model,
             api_key=resolved_key or None,
             temperature=temperature,
-            timeout=25.0,
-            max_retries=1,
+            timeout=15.0,
+            max_retries=0,
         )
     else:
         from langchain_groq import ChatGroq
@@ -122,8 +180,8 @@ def build_llm(
             model=resolved_model,
             api_key=resolved_key or None,
             temperature=temperature,
-            request_timeout=20.0,
-            max_retries=1,
+            request_timeout=12.0,
+            max_retries=0,
         )
 
     with _LLM_CACHE_LOCK:
@@ -513,6 +571,132 @@ def build_media_trace_step(
     }
 
 
+_CAL_VERB_RE = re.compile(
+    r"(?i)\b(?:book|schedule|reschedul\w*|cancel|invite|calendar\s+event|meeting)\b"
+)
+_EMAIL_DRAFT_VERB_RE = re.compile(
+    r"(?i)\b(?:email|reply|draft|send\s+(?:an?\s+)?(?:mail|email|note|update)|follow[- ]?up)\b"
+)
+
+
+def _trailing_tool_batch(messages: list[AnyMessage]) -> list[ToolMessage]:
+    batch: list[ToolMessage] = []
+    for m in reversed(messages):
+        if isinstance(m, ToolMessage):
+            batch.append(m)
+        else:
+            break
+    batch.reverse()
+    return batch
+
+
+def _tool_msg_succeeded(tm: ToolMessage) -> bool:
+    try:
+        data = json.loads(str(tm.content or "{}"))
+    except Exception:
+        return True
+    if not isinstance(data, dict):
+        return True
+    st = str(data.get("status") or "").lower()
+    if st in (
+        "error",
+        "blocked_security",
+        "blocked_policy",
+        "blocked_kill_switch",
+        "ungrounded_recipient",
+        "conflict_detected",
+        "conflict",
+    ):
+        return False
+    return True
+
+
+def _build_deterministic_post_hitl_reply(
+    staged_actions: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> str:
+    """Build a crisp, accurate closing summary directly from executed HITL/notification results."""
+    lines: list[str] = []
+    for rec in staged_actions:
+        atype = rec.get("action_type", "")
+        p = rec.get("payload") or {}
+        aid = rec.get("action_id", "")
+        prio = " (URGENT)" if str(rec.get("priority", "")).lower() == "urgent" else ""
+        if atype == "calendar_event":
+            attendees = ", ".join(p.get("attendees") or []) or "none"
+            lines.append(
+                f"• **Calendar Event Staged{prio}** (`{aid}`): **{p.get('title', 'Meeting')}** "
+                f"from `{p.get('start_time', '')}` to `{p.get('end_time', '')}` (attendees: {attendees})."
+            )
+        elif atype == "calendar_cancellation":
+            lines.append(
+                f"• **Calendar Cancellation Staged{prio}** (`{aid}`): **{p.get('event_title') or p.get('event_id', '')}** "
+                f"— {p.get('reason', 'Schedule update')}."
+            )
+        elif atype == "email_draft":
+            lines.append(
+                f"• **Email Draft Staged{prio}** (`{aid}`): To `{p.get('recipient', '')}` — Subject: **{p.get('subject', '')}**."
+            )
+
+    notif_tools = [
+        ev
+        for ev in events
+        if ev.get("tool") == "send_agent_notification" and ev.get("status") == "notified"
+    ]
+    for nev in notif_tools:
+        out = nev.get("output") or {}
+        args = nev.get("args") or {}
+        title = out.get("title") or args.get("title") or "Notification"
+        mem = " (saved to RAG memory)" if out.get("remembered_in_rag") else ""
+        tg = " and forwarded to Telegram" if out.get("telegram_sent") else ""
+        lines.append(f"• **Notification Sent{mem}{tg}:** **{title}**.")
+
+    if staged_actions:
+        lines.append("\nAwaiting your **HITL approval** in the Dashboard HITL Queue or Telegram.")
+    return "\n".join(lines) if lines else "Action completed cleanly."
+
+
+def _should_fast_close_after_hitl(
+    user_text: str,
+    messages: list[AnyMessage],
+    staged_actions: list[dict[str, Any]],
+) -> bool:
+    """Return True when the trailing tool batch already completed the requested HITL/notification workflow."""
+    batch = _trailing_tool_batch(messages)
+    if not batch:
+        return False
+    if not all(_tool_msg_succeeded(tm) for tm in batch):
+        return False
+
+    batch_names = {str(getattr(tm, "name", "") or "") for tm in batch}
+    staged_types = {str(s.get("action_type") or "") for s in staged_actions}
+    q = str(user_text or "")
+
+    # Never shortcut if user also asked a distinct unread/summary question on a separate plain request
+    if re.search(r"(?i)\b(?:list|show\s+me|what\s+else|also\s+tell\s+me)\b", q):
+        return False
+
+    if "stage_email_draft" in batch_names:
+        wants_cal = bool(_CAL_VERB_RE.search(q))
+        if not wants_cal or ("calendar_event" in staged_types or "calendar_cancellation" in staged_types):
+            return True
+
+    if "send_agent_notification" in batch_names:
+        wants_draft = bool(_EMAIL_DRAFT_VERB_RE.search(q)) and "stage_email_draft" not in staged_types
+        wants_cal = bool(_CAL_VERB_RE.search(q)) and not (
+            "calendar_event" in staged_types or "calendar_cancellation" in staged_types
+        )
+        if not wants_draft and not wants_cal:
+            return True
+
+    if ("stage_calendar_event" in batch_names or "cancel_calendar_event" in batch_names) and staged_actions:
+        wants_email = bool(_EMAIL_DRAFT_VERB_RE.search(q))
+        if not wants_email or "email_draft" in staged_types:
+            return True
+
+    return False
+
+
 def build_agent_graph(
     llm: Optional[Any] = None,
     checkpointer: Optional[Any] = None,
@@ -782,6 +966,7 @@ def build_agent_graph(
             if isinstance(cur_email, dict) and (cur_email.get("body") or cur_email.get("sender") or cur_email.get("thread_id")):
                 source = "incoming_email"
                 rag_query = cur_email
+                skip_rag = False
             else:
                 source = "interactive_chat"
                 last_human = next(
@@ -794,6 +979,9 @@ def build_agent_graph(
                     "body": user_text[:500],
                     "sender": m_email.group(0).lower() if m_email else "",
                 }
+                from src.agent.rag import _extract_meaningful_tokens
+
+                skip_rag = (not m_email) and (len(_extract_meaningful_tokens(user_text)) == 0)
 
             rag_ctx_out = ""
             meta: dict[str, Any] = {
@@ -807,15 +995,17 @@ def build_agent_graph(
                 "context": "",
             }
             rag_error: Optional[str] = None
-            try:
-                from src.agent.rag import retrieve_email_context_with_meta
+            if not skip_rag:
+                try:
+                    from src.agent.rag import retrieve_email_context_with_meta
 
-                meta = retrieve_email_context_with_meta(rag_query, k=3)
-                if meta.get("hits_count", 0) > 0:
-                    rag_ctx_out = str(meta.get("context") or "")[:1600]
-                    add_active_known_recipients(rag_ctx_out)
-            except Exception as exc:
-                rag_error = str(exc)
+                    meta = retrieve_email_context_with_meta(rag_query, k=3)
+                    if meta.get("hits_count", 0) > 0:
+                        rag_ctx_out = str(meta.get("context") or "")[:1600]
+                        add_active_known_recipients(meta.get("matched_senders"))
+                        add_active_known_recipients(meta.get("context"))
+                except Exception as exc:
+                    rag_error = str(exc)
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             hits = int(meta.get("hits_count", 0) or 0)
@@ -906,6 +1096,82 @@ def build_agent_graph(
             model_name = state.get("model_name") or config.get_llm_settings()[1]
             mode = state.get("mode") or config.get_agent_mode()
             canary = state.get("canary_token") or config.generate_canary_token()
+            staged_existing = list(state.get("staged_actions", []))
+            msgs_now = list(state.get("messages", []))
+            last_human_for_close = next(
+                (m for m in reversed(msgs_now) if isinstance(m, HumanMessage)), None
+            )
+            last_human_str = str(last_human_for_close.content) if last_human_for_close else ""
+
+            if llm is None and _should_fast_close_after_hitl(
+                last_human_str, msgs_now, staged_existing
+            ):
+                fast_reply = _build_deterministic_post_hitl_reply(staged_existing, events)
+                fast_reply = mask_pii(fast_reply)
+                fast_msg = AIMessage(content=fast_reply)
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                events.append(
+                    {
+                        "span_type": "llm",
+                        "node": "agent_reason",
+                        "step": step,
+                        "provider": provider,
+                        "model": "deterministic-post-hitl",
+                        "requested_model": model_name,
+                        "fallback_used": False,
+                        "status": "final_response",
+                        "detail": "Synthesized instant reply immediately after HITL staging.",
+                        "input": {"staged_count": len(staged_existing)},
+                        "output": {"tool_calls": [], "content": fast_reply[:1000]},
+                        "tokens": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                        "latency_ms": elapsed_ms,
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
+                events.append(
+                    {
+                        "span_type": "router",
+                        "node": "route_after_reason",
+                        "step": step,
+                        "status": "END",
+                        "detail": f"should_continue=False (post-HITL fast close, step={step}/{max_steps}) -> END reached",
+                        "output": {
+                            "should_continue": False,
+                            "next_node": "END",
+                            "step_count": step,
+                            "max_steps": max_steps,
+                        },
+                        "latency_ms": 0.0,
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
+                removals = _compute_prune_removals(msgs_now)
+                return {
+                    "messages": removals + [fast_msg],
+                    "step_count": step,
+                    "trace_events": events,
+                    "security_alerts": alerts,
+                }
+
+            live_cb = _LIVE_NODE_EVENT_CB.get()
+            if callable(live_cb):
+                try:
+                    live_cb(
+                        {
+                            "span_type": "llm",
+                            "node": "agent_reason",
+                            "step": step,
+                            "status": "thinking",
+                            "detail": (
+                                "HITL staged — preparing next action..."
+                                if staged_existing
+                                else "Analyzing context & planning next step..."
+                            ),
+                            "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        }
+                    )
+                except Exception:
+                    pass
 
             span.set_attribute("llm.provider", provider)
             span.set_attribute("llm.model", model_name)
@@ -921,9 +1187,9 @@ def build_agent_graph(
 
             sys_prompt = build_system_prompt(canary_token=canary, mode=mode)
             rag_ctx = str(state.get("rag_context") or "").strip()
-            if rag_ctx:
+            if rag_ctx and not staged_existing:
                 sys_prompt = f"{sys_prompt}\n\n{rag_ctx}"
-            windowed_msgs = _build_windowed_llm_messages(list(state.get("messages", [])))
+            windowed_msgs = _build_windowed_llm_messages(msgs_now)
             msg_list = [SystemMessage(content=sys_prompt)] + windowed_msgs
 
             callbacks = get_langchain_callbacks()
@@ -933,14 +1199,27 @@ def build_agent_graph(
             try:
                 response: AIMessage = bound_llm.invoke(msg_list, config=invoke_cfg)
             except Exception as exc:
-                err_str = str(exc)
+                if staged_existing or any(
+                    ev.get("tool") == "send_agent_notification" and ev.get("status") == "notified"
+                    for ev in events
+                ):
+                    response = AIMessage(
+                        content=_build_deterministic_post_hitl_reply(staged_existing, events)
+                    )
+                    err_str = ""
+                else:
+                    err_str = str(exc)
                 fallback_on = bool(config.get_session_value("model_fallback_enabled", config.MODEL_FALLBACK_ENABLED))
-                is_rate_limit = "rate_limit_exceeded" in err_str or "429" in err_str
-                is_recoverable = "model_not_found" in err_str or is_rate_limit
-                retry_delay = parse_rate_limit_retry_seconds(err_str)
-                is_daily_quota = ("tokens per day" in err_str.lower()) or ("(tpd)" in err_str.lower())
+                is_rate_limit = bool(err_str) and ("rate_limit_exceeded" in err_str or "429" in err_str)
+                is_recoverable = bool(err_str) and ("model_not_found" in err_str or is_rate_limit)
+                retry_delay = parse_rate_limit_retry_seconds(err_str) if err_str else None
+                is_daily_quota = bool(err_str) and (
+                    ("tokens per day" in err_str.lower()) or ("(tpd)" in err_str.lower())
+                )
 
-                if (
+                if not err_str:
+                    pass
+                elif (
                     llm is None
                     and is_rate_limit
                     and not fallback_on
@@ -993,46 +1272,88 @@ def build_agent_graph(
                 else:
                     raise
 
-            # Grounding guard: reject hallucinated action claims when zero mutating tools executed
+            # Grounding guard: reject hallucinated action claims or ungrounded calendar/email answers
             resp_text_initial = str(response.content or "")
             raw_tc_initial = getattr(response, "tool_calls", None) or []
             cur_traj = list(state.get("tool_trajectory", []))
-            if (
-                grounding_enabled
-                and not raw_tc_initial
-                and _detect_unexecuted_action_claim(resp_text_initial, cur_traj)
-            ):
-                correction = SystemMessage(
-                    content=(
+            last_human_msg = next(
+                (m for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)),
+                None,
+            )
+            last_human_text = str(last_human_msg.content) if last_human_msg else ""
+            has_cur_email = bool(state.get("current_email"))
+
+            guard_specs = [
+                (
+                    _detect_unexecuted_action_claim(
+                        resp_text_initial,
+                        cur_traj,
+                        user_text=last_human_text,
+                        has_current_email=has_cur_email,
+                    ),
+                    "tool_grounding_guard",
+                    (
                         "VERIFICATION ERROR: You stated an email draft, calendar booking, reschedule, or cancellation "
                         "was performed, but ZERO mutating tool calls executed in this turn. Invoke the appropriate tool(s) "
                         "(`check_calendar_availability`, `stage_calendar_event`, `cancel_calendar_event`, `stage_email_draft`) now."
+                    ),
+                    "No calendar or email action was staged because no mutating tool call was invoked. Please retry with the meeting/email details.",
+                    "ungrounded action claim",
+                ),
+                (
+                    _detect_ungrounded_read_query(
+                        last_human_text, resp_text_initial, cur_traj, _CALENDAR_QUERY_RE, _CALENDAR_READ_TOOLS
+                    ),
+                    "calendar_grounding_guard",
+                    (
+                        "VERIFICATION ERROR: The user asked about calendar events or schedule availability, "
+                        "but ZERO calendar tools ran in this turn. NEVER recall calendar events from memory. "
+                        "Call `list_calendar_events` (or `check_calendar_availability`) now."
+                    ),
+                    "I couldn't verify your calendar events because no calendar lookup tool ran. Please ask again so I can check your live calendar.",
+                    "ungrounded calendar answer",
+                ),
+                (
+                    _detect_ungrounded_read_query(
+                        last_human_text,
+                        resp_text_initial,
+                        cur_traj,
+                        _EMAIL_QUERY_RE,
+                        _EMAIL_READ_TOOLS,
+                        has_current_email=has_cur_email,
+                    ),
+                    "email_grounding_guard",
+                    (
+                        "VERIFICATION ERROR: The user asked about received/sent emails or email history, "
+                        "but ZERO email lookup tools ran in this turn. NEVER invent emails, IDs, or threads from memory. "
+                        "Call `query_email_history_tool` (or `fetch_unread_emails`) now."
+                    ),
+                    "I couldn't verify your emails because no email lookup tool ran. Please ask again so I can check your actual mailbox.",
+                    "ungrounded email answer",
+                ),
+            ]
+            if grounding_enabled and not raw_tc_initial:
+                for triggered, node_name, sys_err, fallback_reply, err_label in guard_specs:
+                    if not triggered:
+                        continue
+                    retried = bound_llm.invoke(
+                        msg_list + [response, SystemMessage(content=sys_err)],
+                        config=invoke_cfg,
                     )
-                )
-                retried = bound_llm.invoke(msg_list + [response, correction], config=invoke_cfg)
-                retry_tcs = getattr(retried, "tool_calls", None) or []
-                if retry_tcs:
-                    response = retried
-                else:
-                    response = AIMessage(
-                        content=(
-                            "No calendar or email action was staged because no mutating tool call was invoked. "
-                            "Please retry with the meeting/email details."
-                        )
+                    retry_tcs = getattr(retried, "tool_calls", None) or []
+                    response = retried if retry_tcs else AIMessage(content=fallback_reply)
+                    events.append(
+                        {
+                            "span_type": "guard",
+                            "node": node_name,
+                            "step": step,
+                            "status": "corrected_tool_calls" if retry_tcs else "blocked_hallucination",
+                            "detail": f"Intercepted {err_label}; retried and obtained {len(retry_tcs)} tool call(s).",
+                            "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                            "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        }
                     )
-                events.append(
-                    {
-                        "span_type": "guard",
-                        "node": "tool_grounding_guard",
-                        "step": step,
-                        "status": "corrected_tool_calls" if retry_tcs else "blocked_hallucination",
-                        "detail": (
-                            f"Intercepted ungrounded action claim; retried and obtained {len(retry_tcs)} tool call(s)."
-                        ),
-                        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
-                        "timestamp": datetime.now().isoformat(timespec="seconds"),
-                    }
-                )
+                    break
 
             # Canary leak check & empty-response synthesis
             resp_text = str(response.content or "")
@@ -1428,10 +1749,31 @@ def run_agent_turn(
         pass
     try:
         ws = get_active_service(resolved_mode)
-        seed_emails.update(extract_emails_from_obj(getattr(ws, "emails", None)))
-        seed_emails.update(extract_emails_from_obj(getattr(ws, "events", None)))
-        seed_emails.update(extract_emails_from_obj(getattr(ws, "_emails_cache", None)))
-        seed_emails.update(extract_emails_from_obj(getattr(ws, "_events_cache", None)))
+        targets = [ws, getattr(ws, "_email", None), getattr(ws, "_calendar", None)]
+        for target in targets:
+            if target is None:
+                continue
+            for attr in (
+                "emails",
+                "events",
+                "hitl_queue",
+                "sent_emails",
+                "drafts",
+                "_emails_cache",
+                "_events_cache",
+                "_snapshot_cache",
+            ):
+                seed_emails.update(extract_emails_from_obj(getattr(target, attr, None)))
+        if resolved_mode == "live" and not config._running_under_pytest():
+            try:
+                from src.agent.rag import _load_rag_state
+                from src.agent.persistence import _LIVE_LEDGER_STORE
+
+                rag_st = _load_rag_state()
+                seed_emails.update(extract_emails_from_obj(rag_st.get("indexed_emails")))
+                seed_emails.update(extract_emails_from_obj(_LIVE_LEDGER_STORE))
+            except Exception:
+                pass
     except Exception:
         pass
     set_active_known_recipients(seed_emails)
@@ -1493,6 +1835,31 @@ def run_agent_turn(
         span.set_attribute("agent.provider", resolved_provider)
         span.set_attribute("agent.model", resolved_model)
 
+        def _emit_live_substep(evt: dict[str, Any]) -> None:
+            if on_step is None:
+                return
+            on_step(
+                {
+                    "run_id": resolved_run_id,
+                    "thread_id": thread_id,
+                    "started_at": started_at,
+                    "ended_at": None,
+                    "total_duration_ms": round((time.perf_counter() - t_run0) * 1000, 1),
+                    "status": "running",
+                    "mode": resolved_mode,
+                    "provider": resolved_provider,
+                    "model_name": resolved_model,
+                    "step_count": live_state.get("step_count", 0),
+                    "token_usage": live_state.get("token_usage", {}),
+                    "tool_trajectory": live_state.get("tool_trajectory", []),
+                    "staged_count": len(live_state.get("staged_actions", [])),
+                    "security_alerts": live_state.get("security_alerts", []),
+                    "final_reply": "",
+                    "steps": list(live_state.get("trace_events", [])) + [evt],
+                }
+            )
+
+        live_cb_tok = _LIVE_NODE_EVENT_CB.set(_emit_live_substep if on_step is not None else None)
         try:
             for chunk in compiled.stream(
                 initial_input,
@@ -1577,6 +1944,7 @@ def run_agent_turn(
                 )
             raise
         finally:
+            _LIVE_NODE_EVENT_CB.reset(live_cb_tok)
             set_active_urgency("normal", "")
             set_active_known_recipients(None)
             set_active_service_mode(None)
@@ -1597,6 +1965,11 @@ def run_agent_turn(
         if isinstance(msg, AIMessage) and msg.content:
             final_reply = str(msg.content)
             break
+    if not final_reply.strip():
+        final_reply = (
+            "⚠️ Something went wrong while completing your request and no response could be produced. "
+            "Please try again shortly."
+        )
 
     saved_history: list[dict[str, Any]] = []
     for msg in messages:

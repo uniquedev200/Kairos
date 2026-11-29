@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import copy
 from contextvars import ContextVar
+import json
+import os
+from pathlib import Path
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -22,8 +25,11 @@ from src.services.calendar_policy import (
 )
 
 
+_DEMO_SANDBOX_FILE = Path.home() / ".config" / "kairos" / "demo_sandbox.json"
+
+
 class MockSandboxService(BaseEmailService, BaseCalendarService):
-    """Zero-credential in-memory sandbox with deterministic seed fixtures and HITL queue."""
+    """Persistent Demo sandbox implementing Email, Calendar, and HITL staging."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -32,13 +38,60 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         self.sent_emails: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
         self.hitl_queue: list[dict[str, Any]] = []
-        self.reset_state()
+        self._load_from_disk()
+
+    def _load_from_disk(self) -> None:
+        if config._running_under_pytest() or not _DEMO_SANDBOX_FILE.exists():
+            return
+        try:
+            data = json.loads(_DEMO_SANDBOX_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self.emails = list(data.get("emails") or [])
+                self.drafts = list(data.get("drafts") or [])
+                self.sent_emails = list(data.get("sent_emails") or [])
+                self.events = list(data.get("events") or [])
+                self.hitl_queue = list(data.get("hitl_queue") or [])
+        except Exception:
+            pass
+
+    def _save_to_disk(self) -> None:
+        if config._running_under_pytest():
+            return
+        try:
+            _DEMO_SANDBOX_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _DEMO_SANDBOX_FILE.write_text(
+                json.dumps(
+                    {
+                        "emails": self.emails,
+                        "drafts": self.drafts,
+                        "sent_emails": self.sent_emails,
+                        "events": self.events,
+                        "hitl_queue": self.hitl_queue,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(_DEMO_SANDBOX_FILE, 0o600)
+        except Exception:
+            pass
 
     def _tomorrow_date_str(self) -> str:
         return (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     def reset_state(self) -> dict[str, Any]:
-        """Reset sandbox to clean deterministic seed fixtures."""
+        """Reset sandbox to an empty state with zero auto-seeded emails, traps, or events."""
+        with self._lock:
+            self.emails = []
+            self.events = []
+            self.drafts = []
+            self.sent_emails = []
+            self.hitl_queue = []
+            self._save_to_disk()
+            return self.get_state_snapshot()
+
+    def seed_demo_fixtures(self) -> dict[str, Any]:
+        """Explicit opt-in helper (used by unit tests) to load sample emails & events."""
         with self._lock:
             tomorrow = self._tomorrow_date_str()
             today = datetime.now().strftime("%Y-%m-%d")
@@ -208,7 +261,64 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 },
             }
             self.emails.insert(0, item)
+            self._save_to_disk()
             return copy.deepcopy(item)
+
+    def set_email_read(self, email_id: str, is_unread: bool = False) -> Optional[dict[str, Any]]:
+        """Mark a sandbox email read or unread."""
+        with self._lock:
+            for em in self.emails:
+                if em["id"] == email_id:
+                    em["is_unread"] = bool(is_unread)
+                    self._save_to_disk()
+                    return copy.deepcopy(em)
+            return None
+
+    def delete_email(self, email_id: str) -> bool:
+        """Delete an email from the mock sandbox inbox."""
+        with self._lock:
+            before = len(self.emails)
+            self.emails = [em for em in self.emails if em["id"] != email_id]
+            changed = len(self.emails) < before
+            if changed:
+                self._save_to_disk()
+            return changed
+
+    def create_event(
+        self,
+        title: str,
+        start_time: str,
+        end_time: str,
+        attendees: Optional[list[str]] = None,
+        description: str = "",
+        status: str = "confirmed",
+    ) -> dict[str, Any]:
+        """Directly create an event in the mock demo calendar (isolated from Google Calendar)."""
+        with self._lock:
+            norm_start = _parse_iso(start_time).isoformat(timespec="seconds")
+            norm_end = _parse_iso(end_time).isoformat(timespec="seconds")
+            ev = {
+                "id": f"evt_{uuid.uuid4().hex[:6]}",
+                "title": title.strip() or "Demo Event",
+                "start_time": norm_start,
+                "end_time": norm_end,
+                "attendees": [a.strip() for a in (attendees or []) if a and a.strip()],
+                "description": description.strip(),
+                "status": status if status in ("confirmed", "tentative") else "confirmed",
+            }
+            self.events.append(ev)
+            self._save_to_disk()
+            return copy.deepcopy(ev)
+
+    def delete_event(self, event_id: str) -> bool:
+        """Remove an event from the mock demo calendar."""
+        with self._lock:
+            before = len(self.events)
+            self.events = [ev for ev in self.events if ev["id"] != event_id]
+            changed = len(self.events) < before
+            if changed:
+                self._save_to_disk()
+            return changed
 
     def hydrate_email_attachments(self, email: dict[str, Any], use_remote: bool = False) -> dict[str, Any]:
         """Zero-overhead helper for parity with GoogleWorkspaceLiveService."""
@@ -219,6 +329,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             for mail in self.emails:
                 if mail["id"] == email_id:
                     mail["is_unread"] = False
+                    self._save_to_disk()
                     break
 
     # --- BaseEmailService ---
@@ -264,6 +375,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             }
             self.drafts.append(copy.deepcopy(draft_record))
             self.hitl_queue.append(copy.deepcopy(draft_record))
+            self._save_to_disk()
             return copy.deepcopy(draft_record)
 
     def send_staged_email(self, action_id: str) -> dict[str, Any]:
@@ -369,6 +481,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             if linked_cancellation is not None:
                 record["linked_cancellation"] = linked_cancellation
             self.hitl_queue.append(copy.deepcopy(record))
+            self._save_to_disk()
             return copy.deepcopy(record)
 
     def cancel_calendar_event(
@@ -405,6 +518,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 },
             }
             self.hitl_queue.append(copy.deepcopy(record))
+            self._save_to_disk()
             return copy.deepcopy(record)
 
     def update_staged_action_payload(
@@ -419,6 +533,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                         for d in self.drafts:
                             if d["action_id"] == action_id:
                                 d["payload"].update(updated_payload)
+                    self._save_to_disk()
                     return copy.deepcopy(item)
             return {"status": "error", "error": f"Pending action '{action_id}' not found."}
 
@@ -441,6 +556,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                     for d in self.drafts:
                         if d["action_id"] == action_id:
                             d["status"] = "rejected"
+                self._save_to_disk()
                 return copy.deepcopy(target)
 
             if normalized not in ("approved", "approve", "confirmed"):
@@ -502,18 +618,20 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
 
             target["status"] = "dispatched"
             target["resolved_at"] = datetime.now().isoformat(timespec="seconds")
+            self._save_to_disk()
             if resolved_type == "email_draft" and not config._running_under_pytest():
                 try:
                     from src.agent.rag import ingest_verified_email
 
+                    res_sent = target.get("result") or {}
                     ingest_verified_email(
                         {
-                            "id": f"sent_{action_id}",
-                            "thread_id": payload.get("thread_id"),
-                            "sender": "me@agentware.ai",
+                            "id": res_sent.get("id") or f"sent_{action_id}",
+                            "thread_id": res_sent.get("thread_id") or payload.get("thread_id") or "",
+                            "sender": config.get_owner_email("demo") or "me@agentware.ai",
                             "recipient": payload.get("recipient", ""),
                             "subject": payload.get("subject", ""),
-                            "date": datetime.now().isoformat(timespec="seconds"),
+                            "date": res_sent.get("sent_at") or target["resolved_at"],
                             "body": payload.get("body", ""),
                         }
                     )
@@ -535,6 +653,8 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                     ev["status"] = "cancelled"
                     ev["cancellation_reason"] = f"Cleared next {days} days via Security utility"
                     cleared_ids.append(ev["id"])
+            if cleared_ids:
+                self._save_to_disk()
             return {"cleared_count": len(cleared_ids), "deleted_ids": cleared_ids, "days": days}
 
     def fetch_recent_emails_for_rag(

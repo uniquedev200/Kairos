@@ -25,6 +25,7 @@ export default function SettingsView({
   onSaveSettings,
   onResetWorkingMemory,
   onResetMockState,
+  onFullResetWorkspace,
 }) {
   const s = stateData?.settings || {};
   const providerModels = stateData?.provider_models || {};
@@ -39,6 +40,8 @@ export default function SettingsView({
   const [llmModel, setLlmModel] = useState(s.llm_model || "qwen/qwen3.8-27b");
   const [modelFallbackEnabled, setModelFallbackEnabled] = useState(s.model_fallback_enabled ?? false);
   const [customModel, setCustomModel] = useState("");
+  const [confirmFullReset, setConfirmFullReset] = useState(false);
+  const [fullResetting, setFullResetting] = useState(false);
   const [groqKey, setGroqKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [anthropicKey, setAnthropicKey] = useState("");
@@ -76,7 +79,7 @@ export default function SettingsView({
   const [maxWeeklyCap, setMaxWeeklyCap] = useState(s.max_weekly_meetings ?? 25);
   const [focusStart, setFocusStart] = useState(s.focus_block_start || "13:00");
   const [focusEnd, setFocusEnd] = useState(s.focus_block_end || "14:00");
-  const [enforceWorkHours, setEnforceWorkHours] = useState(s.enforce_work_hours ?? false);
+  const [enforceWorkHours, setEnforceWorkHours] = useState(s.enforce_work_hours ?? true);
   const [enforceFocusBlock, setEnforceFocusBlock] = useState(s.enforce_focus_block ?? true);
   const [enforceWorkingDays, setEnforceWorkingDays] = useState(s.enforce_working_days ?? false);
   const [allowRescheduleOverride, setAllowRescheduleOverride] = useState(
@@ -155,12 +158,7 @@ export default function SettingsView({
     }
   }
 
-  // 6. Security, Guardrails & Trap Pack
-  const [promptGuard, setPromptGuard] = useState(s.prompt_guard_enabled ?? true);
-  const [guardSensitivity, setGuardSensitivity] = useState(s.prompt_guard_sensitivity ?? 0.7);
-  const [structuralIso, setStructuralIso] = useState(s.structural_isolation_enabled ?? true);
-  const [canaryDetect, setCanaryDetect] = useState(s.canary_detection_enabled ?? true);
-  const [dlpRedact, setDlpRedact] = useState(s.dlp_redaction_enabled ?? true);
+  // 3. Reasoning Step Cap (Security protections are always active)
   const [maxSteps, setMaxSteps] = useState(s.max_reasoning_steps ?? 8);
 
   // 7. Observability & Telemetry
@@ -232,11 +230,6 @@ export default function SettingsView({
       custom_instructions: customInst,
       sliding_window_turns: Number(slidingWindowTurns),
       rag_sync_contacts: ragSelectedContacts,
-      prompt_guard_enabled: promptGuard,
-      prompt_guard_sensitivity: Number(guardSensitivity),
-      structural_isolation_enabled: structuralIso,
-      canary_detection_enabled: canaryDetect,
-      dlp_redaction_enabled: dlpRedact,
       max_reasoning_steps: Number(maxSteps),
       phoenix_enabled: phoenixOn,
       langfuse_enabled: langfuseOn,
@@ -560,61 +553,20 @@ export default function SettingsView({
           </div>
         </div>
 
-        {/* Interactive Bot Setup Guide Cards (Telegram & Slack) */}
+        {/* Interactive Bot Setup Guide Card (Telegram) */}
         <div className="pt-2 border-t border-[#F1F3F6] space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h4 className="text-sm font-bold text-[#141519]">
-                Messaging Bot Setup (Telegram &amp; Slack)
+                Telegram Notification &amp; HITL Bot Setup
               </h4>
               <p className="text-[11px] text-[#6B7280]">
-                Configure or revisit your HITL approval &amp; conversational bot anytime.
+                Receive Agent Notifications and HITL Approve / Reject cards right in Telegram, or revisit settings anytime.
               </p>
             </div>
           </div>
 
           <TelegramSetupGuideCard stateData={stateData} />
-
-          <div className="rounded-[22px] bg-[#F8F9FB] border border-[#ECEEF2] p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <img
-                src="/assets/kairos-slack-cartoon.jpg"
-                alt="Kairos Slack Cartoon"
-                className="w-32 h-20 object-cover rounded-2xl border border-[#141519]/10 bg-white shrink-0"
-              />
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-bold text-[#141519]">Slack Workspace Bot</span>
-                  <span className="px-2 py-0.5 rounded-full bg-[#EEF2FF] text-[#3730A3] text-[10px] font-bold">
-                    Logic Coming Soon
-                  </span>
-                </div>
-                <p className="text-[11px] text-[#6B7280]">
-                  Save your preference to receive Block Kit HITL approval cards and slash command chat once Slack App logic is enabled.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const next = !(stateData?.messaging?.slack?.enabled);
-                await api.saveMessagingPreferences({ slack_enabled: next });
-                setNotice(
-                  next
-                    ? "Slack Bot preference enabled (interactive Slack logic coming soon)."
-                    : "Slack Bot preference disabled."
-                );
-                setTimeout(() => setNotice(""), 3000);
-              }}
-              className={`px-4 py-2 rounded-full text-xs font-semibold border cursor-pointer shrink-0 ${
-                stateData?.messaging?.slack?.enabled
-                  ? "bg-[#141519] text-white border-[#141519]"
-                  : "bg-white text-[#141519] border-[#E5E7EB] hover:border-[#141519]"
-              }`}
-            >
-              {stateData?.messaging?.slack?.enabled ? "Slack Enabled ✓" : "Enable Slack Option"}
-            </button>
-          </div>
         </div>
       </section>
 
@@ -675,6 +627,25 @@ export default function SettingsView({
             checked={calDelete}
             onChange={setCalDelete}
           />
+        </div>
+
+        <div className="p-3.5 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2] space-y-2">
+          <div className="flex justify-between text-xs font-bold">
+            <span>Max Reasoning Step Cap</span>
+            <span>{maxSteps} steps</span>
+          </div>
+          <input
+            type="range"
+            min={3}
+            max={15}
+            step={1}
+            value={maxSteps}
+            onChange={(e) => setMaxSteps(Number(e.target.value))}
+            className="w-full accent-[#141519]"
+          />
+          <p className="text-[11px] text-[#6B7280]">
+            Always-on security guardrails enabled: Prompt Guard 2 injection defense, XML content isolation, Canary leak trap, and PII redaction cannot be turned off.
+          </p>
         </div>
       </section>
 
@@ -873,12 +844,13 @@ export default function SettingsView({
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#6B7280] mb-1">
-              External Domain Allowlist (comma-separated)
+              External Email / Domain Allowlist (comma-separated, or * for all)
             </label>
             <input
               type="text"
               value={allowedDomains}
               onChange={(e) => setAllowedDomains(e.target.value)}
+              placeholder="* (all allowed) or agentware.ai, boss@company.com"
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
             />
           </div>
@@ -1030,77 +1002,43 @@ export default function SettingsView({
         </div>
       </section>
 
-      {/* 6. Security, Guardrails & Trap Pack */}
+      {/* 6. Observability & Telemetry Integration */}
       <section className="bg-white rounded-[24px] border border-[#ECEEF2] p-6 space-y-4">
-        <h3 className="text-[16px] font-bold text-[#141519] flex items-center gap-2">
-          <Shield className="w-4 h-4" /> 6. Security, Guardrails & Trap Pack
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <ToggleRow
-            label="Prompt Guard Pre-flight Screening"
-            hint="Routes incoming text through Groq meta-llama/llama-prompt-guard-2-86m."
-            checked={promptGuard}
-            onChange={setPromptGuard}
-          />
-          <ToggleRow
-            label="Structural Boundary Isolation"
-            hint="Wraps untrusted external email bodies inside <untrusted_email_body> tags."
-            checked={structuralIso}
-            onChange={setStructuralIso}
-          />
-          <ToggleRow
-            label="Canary Token Leak Detection"
-            hint="Scans drafts and outbound tool payloads for internal canary secrets."
-            checked={canaryDetect}
-            onChange={setCanaryDetect}
-          />
-          <ToggleRow
-            label="DLP / PII Redaction"
-            hint="Masks credit cards, SSNs, and API keys (gsk_..., sk_...) automatically."
-            checked={dlpRedact}
-            onChange={setDlpRedact}
-          />
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-          <div className="p-3.5 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2]">
-            <div className="flex justify-between text-xs font-bold mb-1">
-              <span>Prompt Guard Sensitivity Threshold</span>
-              <span>{Number(guardSensitivity).toFixed(2)}</span>
-            </div>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={guardSensitivity}
-              onChange={(e) => setGuardSensitivity(Number(e.target.value))}
-              className="w-full accent-[#141519]"
-            />
-          </div>
-          <div className="p-3.5 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2]">
-            <div className="flex justify-between text-xs font-bold mb-1">
-              <span>Max Reasoning Step Cap</span>
-              <span>{maxSteps} steps</span>
-            </div>
-            <input
-              type="range"
-              min={1}
-              max={15}
-              step={1}
-              value={maxSteps}
-              onChange={(e) => setMaxSteps(Number(e.target.value))}
-              className="w-full accent-[#141519]"
-            />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[16px] font-bold text-[#141519]">
+            7. Observability & Telemetry Integration
+          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                stateData?.phoenix?.running
+                  ? "bg-[#ECFDF5] text-[#065F46]"
+                  : "bg-[#F4F5F7] text-[#6B7280]"
+              }`}
+            >
+              Phoenix: {stateData?.phoenix?.running ? "Paired & Streaming" : "Not Launched"}
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await api.launchPhoenix();
+                  setPhoenixOn(true);
+                  setNotice(
+                    res?.started
+                      ? `Arize Phoenix paired & streaming at ${res.url}`
+                      : `Arize Phoenix launch issue: ${res?.phoenix?.error || "unavailable"}`
+                  );
+                } catch (err) {
+                  setNotice(`Arize Phoenix error: ${err.message || err}`);
+                }
+              }}
+              className="px-3 py-1 rounded-full bg-[#141519] text-white text-[11px] font-semibold cursor-pointer"
+            >
+              Pair &amp; Launch Phoenix
+            </button>
           </div>
         </div>
-      </section>
-
-      {/* 7. Observability & Telemetry Integration */}
-      <section className="bg-white rounded-[24px] border border-[#ECEEF2] p-6 space-y-4">
-        <h3 className="text-[16px] font-bold text-[#141519]">
-          7. Observability & Telemetry Integration
-        </h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <ToggleRow
             label="Arize Phoenix In-Process Tracing"
@@ -1211,11 +1149,11 @@ export default function SettingsView({
         </div>
       </section>
 
-      {/* 8. Persistence & Database */}
+      {/* 7. Persistence & Database */}
       <section className="bg-white rounded-[24px] border border-[#ECEEF2] p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-[16px] font-bold text-[#141519] flex items-center gap-2">
-            <Database className="w-4 h-4" /> 8. Persistence & Database
+            <Database className="w-4 h-4" /> 7. Persistence & Database
           </h3>
           <span
             className={`px-3 py-1 rounded-full text-xs font-bold ${
@@ -1264,6 +1202,59 @@ export default function SettingsView({
           >
             <RotateCcw className="w-3.5 h-3.5" /> Reset Mock State
           </button>
+        </div>
+
+        {/* Full Workspace Reset: Calendar (4d) -> Google OAuth -> RAG -> Telegram -> Home */}
+        <div className="mt-4 pt-4 border-t border-[#FEE2E2] rounded-2xl bg-[#FEF2F2]/70 border border-[#FECACA] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="text-xs font-bold text-[#991B1B]">
+              Wipe Integrations &amp; Re-Run Onboarding Setup
+            </div>
+            <p className="text-[11px] text-[#7F1D1D] leading-relaxed max-w-xl">
+              Clears the next 4 days of Google Calendar events (including today), revokes Google OAuth, erases all indexed RAG data (Upstash + Chroma), removes Telegram bot pairing, and returns you to the home page to run setup from scratch.
+            </p>
+          </div>
+          {!confirmFullReset ? (
+            <button
+              type="button"
+              disabled={fullResetting}
+              onClick={() => setConfirmFullReset(true)}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-60"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Wipe Setup &amp; Reset All
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={fullResetting}
+                onClick={() => setConfirmFullReset(false)}
+                className="px-3.5 py-2 rounded-full bg-white border border-[#E5E7EB] text-xs font-semibold text-[#374151] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={fullResetting}
+                onClick={async () => {
+                  setFullResetting(true);
+                  try {
+                    if (onFullResetWorkspace) {
+                      await onFullResetWorkspace();
+                    }
+                  } catch (err) {
+                    setNotice(`Full reset error: ${err.message || err}`);
+                    setFullResetting(false);
+                    setConfirmFullReset(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#991B1B] hover:bg-[#7F1D1D] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                <RotateCcw className={`w-3.5 h-3.5 ${fullResetting ? "animate-spin" : ""}`} />
+                {fullResetting ? "Erasing & Redirecting..." : "Confirm Full Wipe"}
+              </button>
+            </div>
+          )}
         </div>
       </section>
     </form>

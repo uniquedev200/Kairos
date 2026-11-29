@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 import re
+import threading
 from typing import Annotated, Any, Optional
 
 from langchain_core.tools import tool
@@ -24,9 +25,10 @@ _EMAIL_ADDR_RE = re.compile(r"[\w.+-]+@[\w.-]+\.\w+")
 _ACTIVE_CANARY: ContextVar[Optional[str]] = ContextVar("active_canary", default=None)
 _ACTIVE_PRIORITY: ContextVar[str] = ContextVar("active_priority", default="normal")
 _ACTIVE_URGENCY_REASON: ContextVar[str] = ContextVar("active_urgency_reason", default="")
-_ACTIVE_KNOWN_RECIPIENTS: ContextVar[Optional[frozenset[str]]] = ContextVar(
+_ACTIVE_KNOWN_RECIPIENTS: ContextVar[Optional[set[str]]] = ContextVar(
     "active_known_recipients", default=None
 )
+_KNOWN_RECIPIENTS_LOCK = threading.Lock()
 
 
 def extract_emails_from_obj(obj: Any) -> set[str]:
@@ -49,21 +51,24 @@ def extract_emails_from_obj(obj: Any) -> set[str]:
 
 
 def set_active_known_recipients(emails: Optional[set[str] | frozenset[str]]) -> None:
-    """Bind verified recipient addresses for the active turn (None disables grounding check)."""
+    """Bind a shared mutable set of verified recipients for the active turn (None disables check)."""
     if emails is None:
         _ACTIVE_KNOWN_RECIPIENTS.set(None)
     else:
-        _ACTIVE_KNOWN_RECIPIENTS.set(frozenset(str(e).strip().lower() for e in emails if "@" in str(e)))
+        _ACTIVE_KNOWN_RECIPIENTS.set(
+            {str(e).strip().lower() for e in emails if "@" in str(e)}
+        )
 
 
 def add_active_known_recipients(obj: Any) -> None:
-    """Merge newly discovered verified emails (e.g. from RAG or read tools) into active grounding set."""
+    """Mutate the turn's shared recipient set in place so Pregel child contexts propagate discoveries."""
     cur = _ACTIVE_KNOWN_RECIPIENTS.get()
     if cur is None:
         return
     extra = extract_emails_from_obj(obj)
     if extra:
-        _ACTIVE_KNOWN_RECIPIENTS.set(cur | extra)
+        with _KNOWN_RECIPIENTS_LOCK:
+            cur.update(extra)
 
 
 def set_active_canary(canary: Optional[str]) -> None:
@@ -271,12 +276,14 @@ def _impl_stage_calendar_event(
     known = _ACTIVE_KNOWN_RECIPIENTS.get()
     owner_low = (config.get_owner_email() or "").strip().lower()
     if known is not None:
+        with _KNOWN_RECIPIENTS_LOCK:
+            known_snap = set(known)
         ungrounded = [
             a
             for a in (attendees or [])
             if str(a or "").strip()
             and str(a).strip().lower() != owner_low
-            and str(a).strip().lower() not in known
+            and str(a).strip().lower() not in known_snap
         ]
         if ungrounded:
             return {
@@ -290,6 +297,34 @@ def _impl_stage_calendar_event(
     resolved_prio, urg_reason = _resolve_priority(priority)
     masked_title, masked_desc = sec["masked_texts"]
     svc = get_active_service()
+    excl = [replaces_event_id] if replaces_event_id and str(replaces_event_id).strip().lower() not in ("none", "null", "") else None
+    avail = svc.check_calendar_availability(
+        start_time=start_time,
+        end_time=end_time,
+        exclude_event_ids=excl,
+    )
+    blocking_statuses = {
+        "outside_work_hours",
+        "protected_block",
+        "non_working_day",
+        "daily_cap_reached",
+        "weekly_cap_reached",
+    }
+    policy_hits = [
+        c for c in (avail.get("conflicts") or []) if c.get("status") in blocking_statuses
+    ]
+    if policy_hits:
+        reasons = "; ".join(str(c.get("title") or c.get("status")) for c in policy_hits)
+        return {
+            "status": "blocked_policy",
+            "error": (
+                f"Cannot stage calendar event due to policy constraint(s): {reasons}. "
+                "Do NOT stage a meeting here; call stage_email_draft to reply proposing suggested_slots instead."
+            ),
+            "conflicts": avail.get("conflicts", []),
+            "open_windows_on_date": avail.get("open_windows_on_date", []),
+            "suggested_slots": avail.get("suggested_slots", []),
+        }
     res = svc.stage_calendar_event(
         title=masked_title,
         start_time=start_time,
@@ -342,7 +377,9 @@ def _impl_stage_email_draft(
         }
     known = _ACTIVE_KNOWN_RECIPIENTS.get()
     norm_rec = recipient.strip().lower()
-    if known is not None and not is_self_reminder and norm_rec not in known:
+    with _KNOWN_RECIPIENTS_LOCK:
+        is_known = known is None or norm_rec in known
+    if known is not None and not is_self_reminder and not is_known:
         return {
             "status": "ungrounded_recipient",
             "error": (
@@ -470,22 +507,27 @@ def _impl_send_agent_notification(
             remembered = False
 
     telegram_sent = False
+    telegram_error = None
     if not config._running_under_pytest():
         try:
             from src.services.telegram_bot import get_telegram_service
 
-            telegram_sent = get_telegram_service().send_agent_notification(
+            tg = get_telegram_service()
+            telegram_sent = tg.send_agent_notification(
                 title=masked_title,
                 summary=masked_summary,
                 priority=resolved_prio,
                 category=category,
                 source_email_id=source_email_id,
-                non_blocking=True,
+                non_blocking=False,
             )
-        except Exception:
+            if not telegram_sent:
+                telegram_error = tg._last_error
+        except Exception as exc:
             telegram_sent = False
+            telegram_error = str(exc)
 
-    return {
+    res: dict[str, Any] = {
         "status": "notified",
         "notification_id": notif["id"],
         "title": masked_title,
@@ -493,6 +535,9 @@ def _impl_send_agent_notification(
         "remembered_in_rag": remembered,
         "telegram_sent": telegram_sent,
     }
+    if telegram_error:
+        res["telegram_error"] = telegram_error
+    return res
 
 
 # --- Canonical Planned Agent Tools ---
@@ -600,13 +645,95 @@ def send_agent_notification(
 
 @tool
 def query_email_history_tool(
-    query: Annotated[str, Field(description="Search text or question about prior threads or commitments.")],
-    sender: Annotated[Optional[str], Field(description="Optional sender email to scope search.")] = None,
+    query: Annotated[str, Field(description="Search text or question about prior threads, received/sent emails, or commitments.")],
+    sender: Annotated[Optional[str], Field(description="Optional email address to filter received/sent correspondence.")] = None,
 ) -> str:
-    """Search past email threads and scheduling commitments via two-tier RAG."""
+    """Search actual mailbox received/sent emails, pending drafts, and indexed RAG email history."""
     from src.agent.rag import retrieve_email_context
 
-    return retrieve_email_context({"body": query, "sender": sender or ""})
+    if config.is_kill_switch_active():
+        return "Blocked: Emergency Kill-Switch is active."
+
+    svc = get_active_service()
+    target = str(sender or "").strip().lower()
+    if not target:
+        m = _EMAIL_ADDR_RE.search(str(query or ""))
+        if m:
+            target = m.group(0).strip().lower()
+
+    lines: list[str] = []
+    # 1. Inspect actual active mailbox (MockSandboxService or GoogleWorkspaceLiveService)
+    received: list[dict[str, Any]] = []
+    sent: list[dict[str, Any]] = []
+    pending_drafts: list[dict[str, Any]] = []
+
+    if hasattr(svc, "emails") and hasattr(svc, "sent_emails"):
+        received = list(getattr(svc, "emails", []) or [])
+        sent = list(getattr(svc, "sent_emails", []) or [])
+    elif hasattr(svc, "fetch_recent_emails_for_rag"):
+        try:
+            snap = svc.get_state_snapshot() if hasattr(svc, "get_state_snapshot") else {}
+            recent = svc.fetch_recent_emails_for_rag(
+                limit=10,
+                contact_emails=[target] if target else None,
+            )
+            owner = config.get_owner_email("live").lower()
+            for em in recent:
+                s_low = str(em.get("sender") or "").lower()
+                if owner and owner in s_low:
+                    sent.append(em)
+                else:
+                    received.append(em)
+            if not sent and isinstance(snap, dict):
+                sent = list(snap.get("sent_emails") or [])
+        except Exception:
+            pass
+
+    for item in list(getattr(svc, "hitl_queue", []) or []):
+        if item.get("action_type") == "email_draft" and item.get("status") == "pending_approval":
+            pending_drafts.append(item)
+
+    def _matches_target(rec: dict[str, Any], *fields: str) -> bool:
+        if not target:
+            return True
+        return any(target in str(rec.get(f) or "").lower() for f in fields)
+
+    rec_filtered = [e for e in received if _matches_target(e, "sender", "recipient")]
+    sent_filtered = [s for s in sent if _matches_target(s, "recipient", "sender")]
+
+    lines.append(f"=== ACTUAL MAILBOX RECEIVED ({len(rec_filtered)}) ===")
+    if not rec_filtered:
+        lines.append("(none)")
+    for e in rec_filtered[:10]:
+        lines.append(
+            f"- id={e.get('id')} | from={e.get('sender')} | date={e.get('received_at') or e.get('date', '')} "
+            f"| subject={e.get('subject') or '(no subject)'} | unread={e.get('is_unread', False)} "
+            f"| preview={str(e.get('body') or '')[:140]!r}"
+        )
+
+    lines.append(f"\n=== ACTUAL MAILBOX SENT ({len(sent_filtered)}) ===")
+    if not sent_filtered:
+        lines.append("(none)")
+    for s in sent_filtered[:10]:
+        lines.append(
+            f"- id={s.get('id')} | to={s.get('recipient')} | date={s.get('sent_at') or s.get('date', '')} "
+            f"| subject={s.get('subject') or '(no subject)'} | preview={str(s.get('body') or '')[:140]!r}"
+        )
+
+    if pending_drafts:
+        lines.append(f"\n=== PENDING HITL EMAIL DRAFTS ({len(pending_drafts)}) ===")
+        for d in pending_drafts[:6]:
+            p = d.get("payload") or {}
+            if target and target not in str(p.get("recipient") or "").lower():
+                continue
+            lines.append(
+                f"- action_id={d.get('action_id')} | to={p.get('recipient')} | subject={p.get('subject')} | status=pending_approval"
+            )
+
+    rag_ctx = retrieve_email_context({"body": query, "sender": target})
+    lines.append(f"\n{rag_ctx}")
+    lines.append("\nSTRICT RULE: Report ONLY emails listed above. Never invent email IDs, subjects, dates, or messages.")
+    return "\n".join(lines)
 
 
 # --- Section 3 *_tool aliases sharing identical logic ---

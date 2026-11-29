@@ -51,23 +51,35 @@ function humanizeThinkingStep(step) {
       return `Sending notification "${args.title || "Briefing"}"...`;
     }
     if (step.tool === "stage_calendar_event") {
-      return `Staging "${args.title || "meeting"}" for HITL approval...`;
+      return step.status === "pending_approval"
+        ? `Calendar event "${args.title || "meeting"}" staged — finalizing reply...`
+        : `Staging "${args.title || "meeting"}" for HITL approval...`;
     }
     if (step.tool === "stage_email_draft") {
-      return `Drafting email reply to ${args.recipient || "recipient"}...`;
+      return step.status === "pending_approval"
+        ? `Email draft to ${args.recipient || "recipient"} staged — finalizing reply...`
+        : `Drafting email reply to ${args.recipient || "recipient"}...`;
     }
     if (step.tool === "cancel_calendar_event") {
-      return `Staging cancellation for event ${args.event_id || ""}...`;
+      return step.status === "pending_approval"
+        ? `Cancellation for ${args.event_id || "event"} staged — finalizing reply...`
+        : `Staging cancellation for event ${args.event_id || ""}...`;
+    }
+    if (step.tool === "send_agent_notification" && step.status === "notified") {
+      return `Notification sent — finalizing reply...`;
     }
     return `Running ${step.tool}...`;
   }
   if (sType === "llm") {
+    if (step.status === "thinking") {
+      return step.detail || "Finalizing response...";
+    }
     const tcalls = step.output?.tool_calls || [];
     if (tcalls.length > 0) {
       const nextTool = tcalls[0].name;
       if (nextTool === "check_calendar_availability") return "Evaluating requested time slot against calendar...";
       if (nextTool === "stage_calendar_event") return "Preparing calendar booking payload...";
-      if (nextTool === "stage_email_draft") return "Drafting a clear reply message...";
+      if (nextTool === "stage_email_draft") return "Drafting email reply payload...";
       return `Planning next action (${nextTool})...`;
     }
     return "Composing final response...";
@@ -214,9 +226,8 @@ export default function AgentChatView({
         {
           icon: Mail,
           color: "text-[#DC2626]",
-          text: "Draft a polite reschedule reply for Sarah's 14:00 conflict",
-          prompt:
-            "Check Sarah Lead's 14:00 meeting request against my calendar and stage an email draft proposing open alternative slots.",
+          text: "Summarize unread inbox messages",
+          prompt: "Fetch unread emails in my inbox and summarize any meeting requests.",
         },
         {
           icon: Inbox,
@@ -227,15 +238,14 @@ export default function AgentChatView({
         {
           icon: ShieldAlert,
           color: "text-[#D97706]",
-          text: "Inspect any blocked prompt injections or security alerts",
+          text: "Inspect any security alerts or blocked injections",
           prompt: "Report any suspicious prompt injection attempts detected in recent unread emails.",
         },
         {
           icon: Sparkles,
           color: "text-[#7C3AED]",
-          text: "Stage cancellation for tomorrow's tentative partner hold",
-          prompt:
-            "Stage a cancellation in the HITL queue for tomorrow's tentative partner hold (evt_003) due to schedule shift.",
+          text: "List upcoming meetings this week",
+          prompt: "List all upcoming calendar events currently scheduled.",
         },
       ];
 

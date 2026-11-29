@@ -28,6 +28,17 @@ export const api = {
   triggerWatcher: () => request("/api/watcher/trigger", { method: "POST" }),
   injectEmail: (payload) =>
     request("/api/sandbox/inject-email", { method: "POST", body: JSON.stringify(payload) }),
+  createSandboxEvent: (payload) =>
+    request("/api/sandbox/create-event", { method: "POST", body: JSON.stringify(payload) }),
+  deleteSandboxEvent: (eventId) =>
+    request(`/api/sandbox/events/${encodeURIComponent(eventId)}`, { method: "DELETE" }),
+  setSandboxEmailRead: (emailId, is_unread) =>
+    request(`/api/sandbox/emails/${encodeURIComponent(emailId)}/read`, {
+      method: "POST",
+      body: JSON.stringify({ is_unread }),
+    }),
+  deleteSandboxEmail: (emailId) =>
+    request(`/api/sandbox/emails/${encodeURIComponent(emailId)}`, { method: "DELETE" }),
   resetSandbox: (auto_process = true) =>
     request(`/api/sandbox/reset?auto_process=${auto_process}`, { method: "POST" }),
   resetWorkingMemory: () =>
@@ -74,6 +85,20 @@ export const api = {
         }
       }
     }
+    if (buffer.trim()) {
+      try {
+        const evt = JSON.parse(buffer.trim());
+        if (evt.type === "done") finalResult = evt.result;
+      } catch {
+        // ignore partial tail
+      }
+    }
+    if (!finalResult) {
+      return {
+        reply: "⚠️ Something went wrong while processing your request. Please try again shortly.",
+        error: true,
+      };
+    }
     return finalResult;
   },
   updateSettings: (settings) =>
@@ -90,6 +115,8 @@ export const api = {
   clearAgentNotifications: () =>
     request("/api/notifications/clear", { method: "POST" }),
   getRagStatus: () => request("/api/rag/status"),
+  clearRagData: () => request("/api/rag/clear", { method: "POST" }),
+  fullResetWorkspace: () => request("/api/workspace/full-reset", { method: "POST" }),
   syncRagEmails: (limit = 20, email_addresses = []) =>
     request("/api/rag/sync", {
       method: "POST",
