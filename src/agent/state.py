@@ -25,3 +25,5 @@ class AgentState(TypedDict, total=False):
     tool_trajectory: list[str]
     token_usage: dict[str, int]
     triaged_email_ids: list[str]
+    current_email: dict[str, Any]
+    rag_context: str

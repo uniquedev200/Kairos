@@ -11,30 +11,13 @@ from zoneinfo import ZoneInfo
 
 from src import config
 from src.services.base import BaseCalendarService, BaseEmailService
-
-
-def _resolve_user_zone() -> ZoneInfo:
-    tz_label = str(config.get_session_value("user_timezone", config.USER_TIMEZONE))
-    if "UTC" in tz_label and "Kolkata" not in tz_label:
-        return ZoneInfo("UTC")
-    if "New_York" in tz_label:
-        return ZoneInfo("America/New_York")
-    if "Los_Angeles" in tz_label:
-        return ZoneInfo("America/Los_Angeles")
-    if "London" in tz_label:
-        return ZoneInfo("Europe/London")
-    return ZoneInfo("Asia/Kolkata")
-
-
-def _parse_iso(ts: str) -> datetime:
-    """Parse ISO-8601 datetime strings cleanly, converting UTC/aware timestamps to user local naive time."""
-    cleaned = ts.strip()
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    dt = datetime.fromisoformat(cleaned)
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(_resolve_user_zone()).replace(tzinfo=None)
-    return dt
+from src.services.calendar_policy import (
+    evaluate_calendar_availability,
+    find_pending_cancellation,
+    parse_iso as _parse_iso,
+    pending_cancelled_event_ids,
+    resolve_user_zone as _resolve_user_zone,
+)
 
 
 class MockSandboxService(BaseEmailService, BaseCalendarService):
@@ -267,186 +250,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             return active_events
 
     def _pending_cancelled_event_ids(self) -> set[str]:
-        return {
-            str(item.get("payload", {}).get("event_id"))
-            for item in self.hitl_queue
-            if item.get("action_type") == "calendar_cancellation"
-            and item.get("status") == "pending_approval"
-            and item.get("payload", {}).get("event_id")
-        }
-
-    def _effective_events(
-        self, exclude_event_ids: Optional[list[str]] = None
-    ) -> tuple[list[dict[str, Any]], set[str]]:
-        excluded: set[str] = set()
-        if bool(config.get_session_value("allow_reschedule_override", config.ALLOW_RESCHEDULE_OVERRIDE)):
-            excluded.update(str(eid) for eid in (exclude_event_ids or []) if eid)
-            excluded.update(self._pending_cancelled_event_ids())
-        effective = [
-            ev
-            for ev in self.events
-            if ev.get("status") != "cancelled" and ev.get("id") not in excluded
-        ]
-        return effective, excluded
-
-    def _day_counts_and_policy_conflicts(
-        self,
-        day_dt: datetime,
-        effective_events: list[dict[str, Any]],
-    ) -> tuple[int, int, int, int, list[dict[str, Any]]]:
-        day_str = day_dt.strftime("%Y-%m-%d")
-        target_iso_week = day_dt.isocalendar()[:2]
-        daily_count = sum(1 for ev in effective_events if ev["start_time"].startswith(day_str))
-        weekly_count = sum(
-            1 for ev in effective_events if _parse_iso(ev["start_time"]).isocalendar()[:2] == target_iso_week
-        )
-        max_cap = int(config.get_session_value("max_daily_meetings", config.MAX_DAILY_MEETINGS))
-        max_weekly = int(config.get_session_value("max_weekly_meetings", config.MAX_WEEKLY_MEETINGS))
-        working_days = [str(d) for d in config.get_session_value("working_days", config.WORKING_DAYS)]
-        enforce_wd = bool(config.get_session_value("enforce_working_days", config.ENFORCE_WORKING_DAYS))
-
-        policy_conflicts: list[dict[str, Any]] = []
-        if enforce_wd and working_days and day_dt.strftime("%a") not in working_days:
-            policy_conflicts.append(
-                {
-                    "id": "policy_non_working_day",
-                    "title": f"Non-Working Day ({day_dt.strftime('%a')}; working days: {', '.join(working_days)})",
-                    "start_time": f"{day_str}T00:00:00",
-                    "end_time": f"{day_str}T23:59:59",
-                    "status": "non_working_day",
-                }
-            )
-        if daily_count >= max_cap:
-            policy_conflicts.append(
-                {
-                    "id": "policy_daily_cap",
-                    "title": f"Maximum Daily Meeting Cap Reached ({daily_count}/{max_cap})",
-                    "start_time": f"{day_str}T00:00:00",
-                    "end_time": f"{day_str}T23:59:59",
-                    "status": "daily_cap_reached",
-                }
-            )
-        if max_weekly > 0 and weekly_count >= max_weekly:
-            policy_conflicts.append(
-                {
-                    "id": "policy_weekly_cap",
-                    "title": f"Maximum Weekly Meeting Cap Reached ({weekly_count}/{max_weekly})",
-                    "start_time": f"{day_str}T00:00:00",
-                    "end_time": f"{day_str}T23:59:59",
-                    "status": "weekly_cap_reached",
-                }
-            )
-        return daily_count, max_cap, weekly_count, max_weekly, policy_conflicts
-
-    def _day_open_intervals(
-        self,
-        day_dt: datetime,
-        duration: timedelta,
-        pad: timedelta,
-        effective_events: list[dict[str, Any]],
-    ) -> list[tuple[datetime, datetime]]:
-        day_str = day_dt.strftime("%Y-%m-%d")
-        wh_s = str(config.get_session_value("work_hours_start", config.WORK_HOURS_START) or "09:00")
-        wh_e = str(config.get_session_value("work_hours_end", config.WORK_HOURS_END) or "18:00")
-        try:
-            win_start = _parse_iso(f"{day_str}T{wh_s}:00")
-            win_end = _parse_iso(f"{day_str}T{wh_e}:00")
-        except ValueError:
-            win_start = _parse_iso(f"{day_str}T09:00:00")
-            win_end = _parse_iso(f"{day_str}T18:00:00")
-        if win_end <= win_start:
-            return []
-
-        blocked: list[tuple[datetime, datetime]] = []
-        for ev in effective_events:
-            if not ev["start_time"].startswith(day_str):
-                continue
-            blocked.append((_parse_iso(ev["start_time"]) - pad, _parse_iso(ev["end_time"]) + pad))
-
-        if bool(config.get_session_value("enforce_focus_block", config.ENFORCE_FOCUS_BLOCK)):
-            focus_s = str(config.get_session_value("focus_block_start", config.FOCUS_BLOCK_START))
-            focus_e = str(config.get_session_value("focus_block_end", config.FOCUS_BLOCK_END))
-            if focus_s and focus_e and ":" in focus_s and ":" in focus_e:
-                try:
-                    blocked.append((_parse_iso(f"{day_str}T{focus_s}:00"), _parse_iso(f"{day_str}T{focus_e}:00")))
-                except ValueError:
-                    pass
-
-        free: list[tuple[datetime, datetime]] = [(win_start, win_end)]
-        for b_start, b_end in blocked:
-            next_free: list[tuple[datetime, datetime]] = []
-            for f_start, f_end in free:
-                if b_end <= f_start or b_start >= f_end:
-                    next_free.append((f_start, f_end))
-                else:
-                    if f_start < b_start:
-                        next_free.append((f_start, b_start))
-                    if b_end < f_end:
-                        next_free.append((b_end, f_end))
-            free = next_free
-
-        return [(s, e) for s, e in free if (e - s) >= duration]
-
-    def _slot_conflicts_on_day(
-        self,
-        req_start: datetime,
-        req_end: datetime,
-        pad: timedelta,
-        effective_events: list[dict[str, Any]],
-        respect_work_hours: Optional[bool] = None,
-    ) -> list[dict[str, Any]]:
-        conflicts: list[dict[str, Any]] = []
-        for ev in effective_events:
-            ev_start = _parse_iso(ev["start_time"]) - pad
-            ev_end = _parse_iso(ev["end_time"]) + pad
-            if req_start < ev_end and req_end > ev_start:
-                conflicts.append(copy.deepcopy(ev))
-
-        day_str = req_start.strftime("%Y-%m-%d")
-        if bool(config.get_session_value("enforce_focus_block", config.ENFORCE_FOCUS_BLOCK)):
-            focus_s = str(config.get_session_value("focus_block_start", config.FOCUS_BLOCK_START))
-            focus_e = str(config.get_session_value("focus_block_end", config.FOCUS_BLOCK_END))
-            if focus_s and focus_e and ":" in focus_s and ":" in focus_e:
-                try:
-                    fb_start = _parse_iso(f"{day_str}T{focus_s}:00")
-                    fb_end = _parse_iso(f"{day_str}T{focus_e}:00")
-                    if req_start < fb_end and req_end > fb_start:
-                        conflicts.append(
-                            {
-                                "id": "policy_focus_block",
-                                "title": f"Protected Lunch / Focus Block ({focus_s} - {focus_e})",
-                                "start_time": fb_start.isoformat(timespec="seconds"),
-                                "end_time": fb_end.isoformat(timespec="seconds"),
-                                "status": "protected_block",
-                            }
-                        )
-                except ValueError:
-                    pass
-
-        enforce_wh = (
-            bool(config.get_session_value("enforce_work_hours", config.ENFORCE_WORK_HOURS))
-            if respect_work_hours is None
-            else respect_work_hours
-        )
-        if enforce_wh:
-            wh_s = str(config.get_session_value("work_hours_start", config.WORK_HOURS_START) or "09:00")
-            wh_e = str(config.get_session_value("work_hours_end", config.WORK_HOURS_END) or "18:00")
-            try:
-                wh_start = _parse_iso(f"{day_str}T{wh_s}:00")
-                wh_end = _parse_iso(f"{day_str}T{wh_e}:00")
-                if req_start < wh_start or req_end > wh_end:
-                    conflicts.append(
-                        {
-                            "id": "policy_outside_work_hours",
-                            "title": f"Outside Configured Working Hours ({wh_s} - {wh_e})",
-                            "start_time": f"{day_str}T{wh_s}:00",
-                            "end_time": f"{day_str}T{wh_e}:00",
-                            "status": "outside_work_hours",
-                        }
-                    )
-            except ValueError:
-                pass
-        return conflicts
+        return pending_cancelled_event_ids(self.hitl_queue)
 
     def check_calendar_availability(
         self,
@@ -456,138 +260,14 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         exclude_event_ids: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         with self._lock:
-            try:
-                req_start = _parse_iso(start_time)
-                if end_time and str(end_time).strip():
-                    req_end = _parse_iso(end_time)
-                else:
-                    default_dur = int(config.get_session_value("default_meeting_duration", config.DEFAULT_MEETING_DURATION))
-                    req_end = req_start + timedelta(minutes=max(5, default_dur))
-            except ValueError as exc:
-                return {
-                    "available": False,
-                    "error": f"Invalid ISO datetime: {exc}",
-                    "conflicts": [],
-                    "suggested_slots": [],
-                }
-
-            if req_end <= req_start:
-                return {
-                    "available": False,
-                    "error": "end_time must be after start_time.",
-                    "conflicts": [],
-                    "suggested_slots": [],
-                }
-
-            pad = timedelta(
-                minutes=buffer_minutes
-                if buffer_minutes is not None
-                else config.get_buffer_padding_minutes()
+            return evaluate_calendar_availability(
+                events=self.events,
+                hitl_queue=self.hitl_queue,
+                start_time=start_time,
+                end_time=end_time,
+                buffer_minutes=buffer_minutes,
+                exclude_event_ids=exclude_event_ids,
             )
-            effective_events, excluded_ids = self._effective_events(exclude_event_ids)
-
-            conflicts = self._slot_conflicts_on_day(req_start, req_end, pad, effective_events)
-            daily_count, max_cap, weekly_count, max_weekly, policy_conflicts = (
-                self._day_counts_and_policy_conflicts(req_start, effective_events)
-            )
-            conflicts.extend(policy_conflicts)
-
-            suggested_slots: list[dict[str, str]] = []
-            open_windows_on_date: list[str] = []
-            next_available_day: Optional[dict[str, Any]] = None
-
-            if conflicts:
-                duration = req_end - req_start
-                day_blocked = bool(policy_conflicts)
-
-                if not day_blocked:
-                    intervals = self._day_open_intervals(req_start, duration, pad, effective_events)
-                    open_windows_on_date = [
-                        f"{s.strftime('%H:%M')}-{e.strftime('%H:%M')}" for s, e in intervals
-                    ]
-                    for s, e in intervals:
-                        cand_start = s
-                        # Snap start onto clean 15-min grid inside interval when possible
-                        if cand_start + duration <= e:
-                            suggested_slots.append(
-                                {
-                                    "start_time": cand_start.isoformat(timespec="seconds"),
-                                    "end_time": (cand_start + duration).isoformat(timespec="seconds"),
-                                }
-                            )
-                        if len(suggested_slots) >= 3:
-                            break
-
-                # When queried day hit daily/weekly cap or has no valid openings, inspect the next open day in one call
-                if day_blocked or not suggested_slots:
-                    for offset in range(1, 15):
-                        next_day = req_start + timedelta(days=offset)
-                        nd_count, nd_max, nw_count, nw_max, nd_policy = (
-                            self._day_counts_and_policy_conflicts(next_day, effective_events)
-                        )
-                        if nd_policy:
-                            continue
-
-                        nd_str = next_day.strftime("%Y-%m-%d")
-                        nd_intervals = self._day_open_intervals(next_day, duration, pad, effective_events)
-                        nd_windows = [f"{s.strftime('%H:%M')}-{e.strftime('%H:%M')}" for s, e in nd_intervals]
-
-                        nd_suggestions: list[dict[str, str]] = []
-                        # Prioritize the exact requested clock time first on the next eligible day
-                        same_clock_start = datetime.combine(next_day.date(), req_start.time())
-                        same_clock_end = same_clock_start + duration
-                        if not self._slot_conflicts_on_day(
-                            same_clock_start, same_clock_end, pad, effective_events
-                        ):
-                            nd_suggestions.append(
-                                {
-                                    "start_time": same_clock_start.isoformat(timespec="seconds"),
-                                    "end_time": same_clock_end.isoformat(timespec="seconds"),
-                                }
-                            )
-
-                        for s, e in nd_intervals:
-                            if len(nd_suggestions) >= 3:
-                                break
-                            cand_s = s.isoformat(timespec="seconds")
-                            if any(x["start_time"] == cand_s for x in nd_suggestions):
-                                continue
-                            if s + duration <= e:
-                                nd_suggestions.append(
-                                    {
-                                        "start_time": cand_s,
-                                        "end_time": (s + duration).isoformat(timespec="seconds"),
-                                    }
-                                )
-
-                        if nd_suggestions or nd_windows:
-                            next_available_day = {
-                                "date": nd_str,
-                                "daily_meetings": f"{nd_count}/{nd_max}",
-                                "open_windows": nd_windows,
-                            }
-                            if not suggested_slots:
-                                suggested_slots = nd_suggestions
-                            break
-
-            result: dict[str, Any] = {
-                "available": len(conflicts) == 0,
-                "requested_start": req_start.isoformat(timespec="seconds"),
-                "requested_end": req_end.isoformat(timespec="seconds"),
-                "buffer_minutes": int(pad.total_seconds() // 60),
-                "daily_meetings": f"{daily_count}/{max_cap}",
-                "conflicts": conflicts,
-                "suggested_slots": suggested_slots,
-            }
-            if max_weekly > 0:
-                result["weekly_meetings"] = f"{weekly_count}/{max_weekly}"
-            if excluded_ids:
-                result["excluded_event_ids"] = sorted(excluded_ids)
-            if conflicts:
-                result["open_windows_on_date"] = open_windows_on_date
-                if next_available_day is not None:
-                    result["next_available_day"] = next_available_day
-            return result
 
     def stage_calendar_event(
         self,
@@ -646,11 +326,14 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
 
     def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
         with self._lock:
+            existing = find_pending_cancellation(self.hitl_queue, event_id)
+            if existing is not None:
+                return copy.deepcopy(existing)
             target = next((e for e in self.events if e["id"] == event_id), None)
-            if not target:
+            if not target or target.get("status") == "cancelled":
                 return {
                     "status": "error",
-                    "error": f"Event '{event_id}' not found.",
+                    "error": f"Event '{event_id}' not found or already cancelled.",
                 }
             action_id = f"act_{uuid.uuid4().hex[:8]}"
             record = {
@@ -730,8 +413,9 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 target["result"] = sent_item
 
             elif resolved_type == "calendar_event":
+                excl = [payload["replaces_event_id"]] if payload.get("replaces_event_id") else None
                 avail = self.check_calendar_availability(
-                    payload["start_time"], payload["end_time"]
+                    payload["start_time"], payload["end_time"], exclude_event_ids=excl
                 )
                 if not avail["available"]:
                     return {
@@ -762,7 +446,84 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
 
             target["status"] = "dispatched"
             target["resolved_at"] = datetime.now().isoformat(timespec="seconds")
+            if resolved_type == "email_draft" and not config._running_under_pytest():
+                try:
+                    from src.agent.rag import ingest_verified_email
+
+                    ingest_verified_email(
+                        {
+                            "id": f"sent_{action_id}",
+                            "thread_id": payload.get("thread_id"),
+                            "sender": "me@agentware.ai",
+                            "recipient": payload.get("recipient", ""),
+                            "subject": payload.get("subject", ""),
+                            "date": datetime.now().isoformat(timespec="seconds"),
+                            "body": payload.get("body", ""),
+                        }
+                    )
+                except Exception:
+                    pass
             return copy.deepcopy(target)
+
+    def clear_upcoming_events(self, days: int = 4) -> dict[str, Any]:
+        """Cancel all sandbox events falling within the next `days` days."""
+        with self._lock:
+            start_day = datetime.now().date()
+            end_day = start_day + timedelta(days=max(1, min(14, int(days))))
+            cleared_ids: list[str] = []
+            for ev in self.events:
+                if ev.get("status") == "cancelled":
+                    continue
+                ev_day = _parse_iso(ev["start_time"]).date()
+                if start_day <= ev_day < end_day:
+                    ev["status"] = "cancelled"
+                    ev["cancellation_reason"] = f"Cleared next {days} days via Security utility"
+                    cleared_ids.append(ev["id"])
+            return {"cleared_count": len(cleared_ids), "deleted_ids": cleared_ids, "days": days}
+
+    def fetch_recent_emails_for_rag(
+        self,
+        limit: int = 20,
+        contact_emails: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        """Return sandbox emails + dispatched replies filtered by optional contact addresses."""
+        with self._lock:
+            combined = list(self.emails) + [
+                {
+                    "id": s["id"],
+                    "thread_id": s.get("thread_id"),
+                    "sender": "me@agentware.ai",
+                    "recipient": s.get("recipient", ""),
+                    "subject": s.get("subject", ""),
+                    "body": s.get("body", ""),
+                    "received_at": s.get("sent_at", ""),
+                }
+                for s in self.sent_emails
+            ]
+            targets = [a.strip().lower() for a in (contact_emails or []) if a and "@" in a]
+            if targets:
+                combined = [
+                    em
+                    for em in combined
+                    if any(
+                        t in str(em.get("sender", "")).lower()
+                        or t in str(em.get("recipient", "")).lower()
+                        for t in targets
+                    )
+                ]
+            return copy.deepcopy(combined[: max(1, min(50, int(limit)))])
+
+    def list_known_contacts(self) -> list[str]:
+        with self._lock:
+            contacts: set[str] = set()
+            for em in self.emails:
+                if "@" in str(em.get("sender", "")):
+                    contacts.add(str(em["sender"]).strip().lower())
+            for ev in self.events:
+                for a in ev.get("attendees") or []:
+                    if "@" in str(a) and str(a).strip().lower() != "me@agentware.ai":
+                        contacts.add(str(a).strip().lower())
+            return sorted(contacts)
 
 
 _SANDBOX_INSTANCE: Optional[MockSandboxService] = None

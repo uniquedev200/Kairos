@@ -11,6 +11,7 @@ import {
   Database,
   GitBranch,
   Play,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -21,6 +22,7 @@ import FormattedMessage from "./FormattedMessage.jsx";
 const NODE_STYLE = {
   graph: { label: "graph", badge: "bg-[#F3F4F6] text-[#1F2937]", Icon: Play },
   guard: { label: "guard", badge: "bg-[#FEF3C7] text-[#92400E]", Icon: ShieldCheck },
+  rag: { label: "rag", badge: "bg-[#F3E8FF] text-[#6B21A8]", Icon: Search },
   llm: { label: "model", badge: "bg-[#EEF2FF] text-[#3730A3]", Icon: Bot },
   tool: { label: "tool", badge: "bg-[#ECFDF5] text-[#065F46]", Icon: Wrench },
   router: { label: "router", badge: "bg-[#E0F2FE] text-[#075985]", Icon: GitBranch },
@@ -50,6 +52,10 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
   const modelStepsCount = activeSteps.filter((s) => s.span_type === "llm").length;
   const toolStepsCount = activeSteps.filter((s) => s.span_type === "tool").length;
   const guardStepsCount = activeSteps.filter((s) => s.span_type === "guard").length;
+  const ragStepsCount = activeSteps.filter((s) => s.span_type === "rag").length;
+  const ragHitsTotal = activeSteps
+    .filter((s) => s.span_type === "rag")
+    .reduce((acc, s) => acc + (s.output?.hits_count || 0), 0);
 
   const filteredLogs = useMemo(() => {
     if (logFilter === "all") return activityLog;
@@ -71,8 +77,10 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
               className={`w-2.5 h-2.5 rounded-full ${
                 watcher.state === "processing"
                   ? "bg-[#6366F1] animate-ping"
-                  : watcher.state === "paused_kill_switch"
+                  : watcher.state === "paused_kill_switch" || watcher.state === "error"
                   ? "bg-[#EF4444]"
+                  : watcher.state === "rate_limited" || watcher.state === "cooldown"
+                  ? "bg-[#F59E0B]"
                   : "bg-[#10B981]"
               }`}
             />
@@ -134,7 +142,7 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                 const dot =
                   run.status === "running"
                     ? "bg-[#6366F1] animate-ping"
-                    : run.status === "blocked"
+                    : run.status === "blocked" || run.status === "error"
                     ? "bg-[#EF4444]"
                     : run.status === "halted"
                     ? "bg-[#F59E0B]"
@@ -198,7 +206,7 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                         const indent =
                           sType === "graph"
                             ? "pl-2"
-                            : sType === "guard" || sType === "llm"
+                            : sType === "guard" || sType === "rag" || sType === "llm"
                             ? "pl-5"
                             : "pl-8";
                         return (
@@ -255,6 +263,13 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                       className="px-4 py-1.5 rounded-xl bg-[#FEF3C7] border border-[#FDE68A] text-[#92400E] text-xs font-semibold cursor-pointer"
                     >
                       preflight ({guardStepsCount}/{guardStepsCount})
+                    </button>
+                    <ArrowDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                    <button
+                      onClick={() => selectByType("rag")}
+                      className="px-4 py-1.5 rounded-xl bg-[#F3E8FF] border border-[#D8B4FE] text-[#6B21A8] text-xs font-semibold cursor-pointer"
+                    >
+                      rag_retrieve ({ragStepsCount} · {ragHitsTotal} hit{ragHitsTotal === 1 ? "" : "s"})
                     </button>
                     <ArrowDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
                     <button

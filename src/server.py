@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -24,11 +24,22 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from src import config
 from src.agent.graph import get_thread_chat_history, run_agent_turn
-from src.agent.persistence import get_checkpointer
+from src.agent.persistence import get_checkpointer, get_postgres_sync_status
+from src.agent.rag import get_rag_status, record_rag_sync, sync_sender_history
 from src.agent.watcher import get_watcher
-from src.monitoring.observers import init_observability_callbacks
+from src.monitoring.observers import init_observability_callbacks, invalidate_callbacks_cache
 from src.monitoring.otel import clear_spans, export_traces_to_json, get_exported_spans, init_otel_tracer
 from src.monitoring.phoenix_setup import init_phoenix
+from src.services.google_live import get_google_live_service
+from src.services.google_oauth import (
+    build_authorization_url,
+    disconnect_google_oauth,
+    exchange_code_for_tokens,
+    get_oauth_status,
+    get_redirect_uri,
+    is_google_oauth_connected,
+    set_live_sync_checkpoint,
+)
 from src.services.mock_service import get_active_service, get_mock_service
 
 FRONTEND_DIST = _PROJECT_ROOT / "frontend" / "dist"
@@ -36,6 +47,8 @@ FRONTEND_DIST = _PROJECT_ROOT / "frontend" / "dist"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    config.load_persistent_settings()
+    set_live_sync_checkpoint()
     init_otel_tracer()
     init_observability_callbacks()
     watcher = get_watcher()
@@ -146,6 +159,7 @@ class SettingsUpdateRequest(BaseModel):
     allowed_domains: Optional[list[str]] = None
     custom_instructions: Optional[str] = None
     sliding_window_turns: Optional[int] = None
+    rag_sync_contacts: Optional[list[str]] = None
     # 6. Security & Guardrails
     prompt_guard_enabled: Optional[bool] = None
     prompt_guard_sensitivity: Optional[float] = None
@@ -169,8 +183,19 @@ class SettingsUpdateRequest(BaseModel):
     supabase_db_url: Optional[str] = None
 
 
+class GoogleOAuthExchangeRequest(BaseModel):
+    code: str
+    state: Optional[str] = None
+    redirect_uri: Optional[str] = None
+
+
 class TestRunRequest(BaseModel):
     suite: str = Field(default="all", pattern="^(all|services_deepeval|giskard|promptfoo)$")
+
+
+class RagSyncRequest(BaseModel):
+    limit: int = Field(default=20, ge=1, le=50)
+    email_addresses: list[str] = Field(default_factory=list)
 
 
 # --- State & Control Endpoints ---
@@ -182,22 +207,48 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/state")
 def get_state() -> dict[str, Any]:
-    snapshot = get_mock_service().get_state_snapshot()
+    mode = config.get_agent_mode()
+    if mode == "live" and is_google_oauth_connected():
+        snapshot = get_google_live_service().get_state_snapshot()
+    elif mode == "live":
+        snapshot = {
+            "emails": [],
+            "drafts": [],
+            "sent_emails": [],
+            "events": [],
+            "hitl_queue": [],
+            "provider": "google_oauth_unconnected",
+        }
+    else:
+        snapshot = get_mock_service().get_state_snapshot()
+
     watcher_status = get_watcher().get_status()
     return {
         "settings": config.get_all_runtime_settings(),
         "provider_models": config.PROVIDER_MODELS,
         "watcher": watcher_status,
         "sandbox": snapshot,
+        "google_oauth": get_oauth_status(),
+        "postgres_sync": get_postgres_sync_status(),
         "otel_spans": get_exported_spans()[-60:],
         "phoenix_url": f"http://localhost:{config.PHOENIX_PORT}",
         "giskard_report_exists": (config.TESTS_DIR / "trap_pack_scan_report.html").exists(),
+        "rag_status": get_rag_status(include_count=False),
     }
 
 
 @app.post("/api/mode")
 def switch_mode(req: ModeRequest) -> dict[str, Any]:
+    prev_mode = config.get_agent_mode()
     config.set_session_value("agent_mode", req.mode)
+    config.save_persistent_settings()
+    if prev_mode != req.mode:
+        if req.mode == "live":
+            get_watcher().restore_live_state()
+            if is_google_oauth_connected():
+                get_google_live_service().invalidate_cache(trigger_bg=True)
+        else:
+            get_watcher().clear_runtime_logs()
     get_watcher().trigger_now()
     return {"mode": config.get_agent_mode()}
 
@@ -233,25 +284,29 @@ def inject_email(req: InjectEmailRequest) -> dict[str, Any]:
         body=req.body,
         recipient=req.recipient,
     )
-    if req.auto_process:
+    if req.auto_process and config.get_agent_mode() == "demo":
         get_watcher().trigger_now()
-    return {"email": created, "auto_triggered": req.auto_process}
+    return {"email": created, "auto_triggered": bool(req.auto_process and config.get_agent_mode() == "demo")}
 
 
 @app.post("/api/sandbox/reset")
 def reset_sandbox(auto_process: bool = True) -> dict[str, Any]:
     svc = get_mock_service()
     snap = svc.reset_state()
-    watcher = get_watcher()
-    watcher.clear_runtime_logs()
-    if auto_process:
-        watcher.trigger_now()
+    if config.get_agent_mode() == "demo":
+        watcher = get_watcher()
+        watcher.clear_runtime_logs()
+        if auto_process:
+            watcher.trigger_now()
     return {"reset": True, "sandbox": snap}
 
 
 @app.put("/api/hitl/{action_id}")
 def edit_hitl_payload(action_id: str, req: HITLEditRequest) -> dict[str, Any]:
-    res = get_mock_service().update_staged_action_payload(action_id, req.payload)
+    if config.get_agent_mode() == "live" and is_google_oauth_connected():
+        res = get_google_live_service().update_staged_action_payload(action_id, req.payload)
+    else:
+        res = get_mock_service().update_staged_action_payload(action_id, req.payload)
     if res.get("status") == "error":
         raise HTTPException(status_code=404, detail=res["error"])
     return res
@@ -428,8 +483,181 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         get_watcher().trigger_now()
     if "supabase_db_url" in data and data["supabase_db_url"]:
         get_checkpointer(db_url=data["supabase_db_url"], force_refresh=True)
+    config.save_persistent_settings()
+    invalidate_callbacks_cache()
     init_observability_callbacks()
     return {"settings": config.get_all_runtime_settings()}
+
+
+# --- Google OAuth 2.0 & Live Workspace Routes ---
+
+@app.get("/api/oauth/google/status")
+def google_oauth_status() -> dict[str, Any]:
+    return get_oauth_status()
+
+
+@app.get("/api/oauth/google/start")
+def google_oauth_start() -> dict[str, Any]:
+    redirect_uri = get_redirect_uri()
+    try:
+        auth_url, state = build_authorization_url(redirect_uri)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"auth_url": auth_url, "redirect_uri": redirect_uri, "state": state}
+
+
+@app.get("/api/oauth/google/callback")
+def google_oauth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    redirect_uri = get_redirect_uri()
+    if error:
+        return RedirectResponse(url=f"/?setup=live&oauth_error={error}")
+    if not code:
+        return RedirectResponse(url="/?setup=live&oauth_error=missing_code")
+    try:
+        status = exchange_code_for_tokens(code=code, state=state, redirect_uri=redirect_uri)
+        config.set_session_value("agent_mode", "live")
+        config.set_session_value("email_provider", "Gmail API")
+        config.set_session_value("calendar_provider", "Google Calendar v3")
+        config.save_persistent_settings()
+        get_watcher().restore_live_state()
+        get_google_live_service().invalidate_cache(trigger_bg=True)
+        get_watcher().trigger_now()
+        email_q = status.get("email") or ""
+        return RedirectResponse(url=f"/?tab=overview&oauth=connected&email={email_q}")
+    except Exception as exc:
+        return RedirectResponse(url=f"/?setup=live&oauth_error={str(exc)[:140]}")
+
+
+@app.post("/api/oauth/google/exchange")
+def google_oauth_exchange(req: GoogleOAuthExchangeRequest) -> dict[str, Any]:
+    resolved_redirect = (req.redirect_uri or get_redirect_uri()).replace("://0.0.0.0:", "://localhost:")
+    try:
+        status = exchange_code_for_tokens(
+            code=req.code,
+            state=req.state,
+            redirect_uri=resolved_redirect,
+        )
+        config.set_session_value("agent_mode", "live")
+        config.set_session_value("email_provider", "Gmail API")
+        config.set_session_value("calendar_provider", "Google Calendar v3")
+        config.save_persistent_settings()
+        get_watcher().restore_live_state()
+        get_google_live_service().invalidate_cache(trigger_bg=True)
+        get_watcher().trigger_now()
+        return {"ok": True, "google_oauth": status}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/oauth/google/sync-reset")
+def google_oauth_sync_reset() -> dict[str, Any]:
+    epoch = set_live_sync_checkpoint()
+    if is_google_oauth_connected():
+        get_google_live_service().invalidate_cache(trigger_bg=True)
+    get_watcher().trigger_now()
+    return {"sync_started_at": epoch, "google_oauth": get_oauth_status()}
+
+
+@app.post("/api/oauth/google/disconnect")
+def google_oauth_disconnect() -> dict[str, Any]:
+    status = disconnect_google_oauth()
+    if config.get_agent_mode() == "live":
+        config.set_session_value("agent_mode", "demo")
+    return {"ok": True, "google_oauth": status, "mode": config.get_agent_mode()}
+
+
+@app.post("/api/live/refresh")
+def refresh_live_workspace() -> dict[str, Any]:
+    if not is_google_oauth_connected():
+        raise HTTPException(status_code=400, detail="Google OAuth is not connected.")
+    snap = get_google_live_service().get_state_snapshot(force_refresh=True)
+    get_watcher().trigger_now()
+    return {"refreshed": True, "sandbox": snap}
+
+
+@app.post("/api/calendar/clear-upcoming")
+def clear_upcoming_calendar_events(days: int = 4) -> dict[str, Any]:
+    """Temporarily clear all scheduled calendar events in the next 1-14 days (default 4 days)."""
+    bounded_days = max(1, min(14, int(days)))
+    if config.get_agent_mode() == "live":
+        if not is_google_oauth_connected():
+            raise HTTPException(status_code=400, detail="Google OAuth is not connected.")
+        res = get_google_live_service().clear_upcoming_events(days=bounded_days)
+    else:
+        res = get_mock_service().clear_upcoming_events(days=bounded_days)
+    return {"ok": True, "mode": config.get_agent_mode(), **res}
+
+
+@app.get("/api/rag/status")
+def rag_status_endpoint() -> dict[str, Any]:
+    """Return Email RAG backend status, vector count, and selectable known contact emails."""
+    mode = config.get_agent_mode()
+    contacts: list[str] = []
+    if mode == "live":
+        if is_google_oauth_connected():
+            try:
+                contacts = get_google_live_service().list_known_contacts()
+            except Exception:
+                contacts = []
+    else:
+        contacts = get_mock_service().list_known_contacts()
+    status = get_rag_status(include_count=True)
+    merged_contacts = sorted(set(contacts) | set(status.get("selected_addresses") or []))
+    return {**status, "mode": mode, "available_contacts": merged_contacts}
+
+
+@app.post("/api/rag/sync")
+def rag_sync_endpoint(req: RagSyncRequest) -> dict[str, Any]:
+    """Sync & index up to `limit` (default 20) clean historical emails for selected email addresses."""
+    mode = config.get_agent_mode()
+    contacts = [a.strip().lower() for a in req.email_addresses if a and "@" in a]
+    if mode == "live":
+        if not is_google_oauth_connected():
+            raise HTTPException(status_code=400, detail="Google OAuth is not connected.")
+        raw_emails = get_google_live_service().fetch_recent_emails_for_rag(
+            limit=req.limit,
+            contact_emails=contacts or None,
+        )
+    else:
+        raw_emails = get_mock_service().fetch_recent_emails_for_rag(
+            limit=req.limit,
+            contact_emails=contacts or None,
+        )
+
+    synced = sync_sender_history(
+        sender_email=contacts,
+        raw_emails=raw_emails,
+        max_emails=req.limit,
+        screen_with_guard=True,
+    )
+    skipped_flagged = max(0, len(raw_emails) - synced) if not contacts else 0
+    if contacts:
+        # Count matched emails rejected by anti-poisoning security barrier
+        matched = [
+            em
+            for em in raw_emails
+            if any(
+                c in str(em.get("sender", "")).lower() or c in str(em.get("recipient", "")).lower()
+                for c in contacts
+            )
+        ]
+        skipped_flagged = max(0, len(matched) - synced)
+    record_rag_sync(selected_addresses=contacts, indexed_count=synced)
+    status = get_rag_status(include_count=True)
+    return {
+        "ok": True,
+        "mode": mode,
+        "limit": req.limit,
+        "synced_count": synced,
+        "total_fetched": len(raw_emails),
+        "skipped_flagged": skipped_flagged,
+        "selected_addresses": contacts,
+        **status,
+    }
 
 
 @app.post("/api/telemetry/phoenix/launch")
@@ -508,4 +736,4 @@ def serve_spa(full_path: str):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("src.server:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("src.server:app", host="127.0.0.1", port=8000, reload=False)

@@ -17,6 +17,8 @@ export default function OverviewDashboard({
 }) {
   const sandbox = stateData?.sandbox || {};
   const watcher = stateData?.watcher || {};
+  const isLive = stateData?.settings?.agent_mode === "live";
+  const syncStartedAt = stateData?.google_oauth?.sync_started_at;
   const emails = sandbox.emails || [];
   const hitlQueue = sandbox.hitl_queue || [];
   const pendingHitl = hitlQueue.filter((a) => a.status === "pending_approval");
@@ -30,7 +32,12 @@ export default function OverviewDashboard({
       <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 sm:p-7 shadow-[0_2px_10px_rgba(15,23,42,0.03)]">
         <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
           <h2 className="text-[18px] font-bold text-[#141519]">Overview</h2>
-          <div className="flex items-center gap-2 text-xs text-[#6B7280]">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#6B7280]">
+            {isLive && syncStartedAt && (
+              <span className="px-2.5 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] font-semibold">
+                Sync from {syncStartedAt.slice(11, 19)}
+              </span>
+            )}
             <span className="px-2.5 py-1 rounded-full bg-[#F4F5F7] font-medium">
               Memory: {watcher.persistence_backend || "memory"}
             </span>
@@ -139,7 +146,9 @@ export default function OverviewDashboard({
           <div className="space-y-3 flex-1 min-h-0 overflow-y-auto pr-1">
             {pendingHitl.length === 0 ? (
               <div className="p-6 rounded-2xl bg-[#F8F9FB] border border-dashed border-[#D1D5DB] text-center text-sm text-[#6B7280]">
-                No pending approvals right now. Use Compose Email to test a new incoming message.
+                {isLive
+                  ? "No pending approvals right now. New emails received after your live sync point will trigger HITL approvals here."
+                  : "No pending approvals right now. Use Compose Email to test a new incoming message."}
               </div>
             ) : (
               pendingHitl.map((item) => (

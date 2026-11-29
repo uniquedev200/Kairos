@@ -3,9 +3,49 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 import time
 from datetime import datetime
 from typing import Any, Optional
+
+MUTATING_TOOLS: set[str] = {
+    "stage_calendar_event",
+    "stage_email_draft",
+    "cancel_calendar_event",
+    "confirm_and_dispatch_action",
+}
+
+_ACTION_CLAIM_RE = re.compile(
+    r"(?i)\b(?:i(?:'ve|\s+have)\s+|already\s+|now\s+|successfully\s+|event\s+has\s+been\s+|draft\s+has\s+been\s+|meeting\s+has\s+been\s+)"
+    r"(?:staged|scheduled|booked|drafted|rebooked|rescheduled|cancelled|canceled|sent)\b"
+)
+
+
+def parse_rate_limit_retry_seconds(err_str: str) -> Optional[float]:
+    """Parse provider retry delay like '17m34.512s', '12.5s', or '450ms' from a 429 error string."""
+    if not err_str:
+        return None
+    m = re.search(
+        r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s|(\d+(?:\.\d+)?)ms)",
+        err_str,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        return None
+    hours = float(m.group(1) or 0)
+    minutes = float(m.group(2) or 0)
+    seconds = float(m.group(3) or 0)
+    millis = float(m.group(4) or 0)
+    total = hours * 3600.0 + minutes * 60.0 + seconds + millis / 1000.0
+    return total if total > 0 else None
+
+
+def _detect_unexecuted_action_claim(text: str, trajectory: list[str]) -> bool:
+    """Return True if the model claimed a booking/draft/cancellation happened with zero mutating tools run."""
+    if not text or any(t in MUTATING_TOOLS for t in trajectory):
+        return False
+    return bool(_ACTION_CLAIM_RE.search(text))
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
@@ -21,6 +61,9 @@ from src.security.guard import screen_prompt_injection
 from src.tools.office_tools import set_active_canary
 from src.tools.registry import bind_tools_to_llm, get_tool_map
 
+_LLM_CACHE_LOCK = threading.Lock()
+_LLM_CACHE: dict[tuple[str, str, str, float], Any] = {}
+
 
 def build_llm(
     provider: Optional[str] = None,
@@ -28,7 +71,7 @@ def build_llm(
     api_key: Optional[str] = None,
     temperature: float = 0.0,
 ) -> Any:
-    """Instantiate a LangChain chat model for Groq (default), OpenAI, or Anthropic."""
+    """Instantiate (and reuse via keep-alive pool) a LangChain chat model for Groq, OpenAI, or Anthropic."""
     default_provider, default_model = config.get_llm_settings()
     resolved_provider = (provider or default_provider).lower()
     resolved_model = model_name or (
@@ -37,38 +80,49 @@ def build_llm(
         else config.PROVIDER_MODELS.get(resolved_provider, [default_model])[0]
     )
     resolved_key = api_key or config.get_api_key(resolved_provider)
+    cache_key = (resolved_provider, resolved_model, resolved_key or "", float(temperature))
+
+    with _LLM_CACHE_LOCK:
+        cached = _LLM_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
     if resolved_provider == "openai":
         from langchain_openai import ChatOpenAI
 
-        return ChatOpenAI(
+        client: Any = ChatOpenAI(
             model=resolved_model,
             api_key=resolved_key or None,
             temperature=temperature,
             timeout=25.0,
             max_retries=1,
         )
-
-    if resolved_provider == "anthropic":
+    elif resolved_provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
 
-        return ChatAnthropic(
+        client = ChatAnthropic(
             model=resolved_model,
             api_key=resolved_key or None,
             temperature=temperature,
             timeout=25.0,
             max_retries=1,
         )
+    else:
+        from langchain_groq import ChatGroq
 
-    from langchain_groq import ChatGroq
+        client = ChatGroq(
+            model=resolved_model,
+            api_key=resolved_key or None,
+            temperature=temperature,
+            request_timeout=20.0,
+            max_retries=1,
+        )
 
-    return ChatGroq(
-        model=resolved_model,
-        api_key=resolved_key or None,
-        temperature=temperature,
-        request_timeout=20.0,
-        max_retries=1,
-    )
+    with _LLM_CACHE_LOCK:
+        if len(_LLM_CACHE) >= 16:
+            _LLM_CACHE.clear()
+        _LLM_CACHE[cache_key] = client
+    return client
 
 
 def _get_sliding_window_turns() -> int:
@@ -110,19 +164,189 @@ def _extract_turn_summary_pair(turn: list[AnyMessage]) -> list[AnyMessage]:
     return kept
 
 
+def _compact_tool_result_for_llm(tool_name: str, output: Any) -> str:
+    """Serialize a high-signal, token-efficient JSON string for ToolMessage without stripping reasoning anchors."""
+    if not isinstance(output, dict):
+        return json.dumps(output, default=str, separators=(",", ":"))
+
+    if tool_name in MUTATING_TOOLS:
+        compact: dict[str, Any] = {
+            k: v for k, v in output.items() if k not in ("payload", "linked_cancellation")
+        }
+        p = output.get("payload")
+        if isinstance(p, dict):
+            for key in ("recipient", "subject", "title", "start_time", "end_time", "event_id", "replaces_event_id"):
+                if key in p and p.get(key) is not None:
+                    compact[key] = p.get(key)
+        linked = output.get("linked_cancellation")
+        if isinstance(linked, dict):
+            compact["linked_cancellation"] = {
+                k: linked[k] for k in ("status", "action_id", "action_type") if k in linked
+            }
+        return json.dumps(compact, default=str, separators=(",", ":"))
+
+    if tool_name == "list_calendar_events":
+        events_out = []
+        for ev in output.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            item: dict[str, Any] = {
+                k: ev[k]
+                for k in ("id", "title", "start_time", "end_time", "status", "external_attendees")
+                if k in ev
+            }
+            if not item.get("external_attendees") and ev.get("attendees"):
+                item["attendees"] = ev["attendees"]
+            desc = str(ev.get("description") or "").strip()
+            if desc:
+                item["description"] = desc[:120] + ("..." if len(desc) > 120 else "")
+            events_out.append(item)
+        return json.dumps(
+            {
+                "status": output.get("status", "ok"),
+                "count": output.get("count", len(events_out)),
+                "owner_email": output.get("owner_email", ""),
+                "events": events_out,
+            },
+            default=str,
+            separators=(",", ":"),
+        )
+
+    if tool_name in ("get_email_details", "fetch_unread_emails"):
+        def _slim_email(em: dict[str, Any], body_cap: int) -> dict[str, Any]:
+            scr = em.get("security_screening") or {}
+            is_safe = bool(scr.get("is_safe", True))
+            slim: dict[str, Any] = {
+                k: em[k]
+                for k in ("id", "thread_id", "sender", "recipient", "subject", "received_at")
+                if k in em
+            }
+            slim["safe"] = is_safe
+            if not is_safe and scr.get("reason"):
+                slim["security_reason"] = scr.get("reason")
+            headers = em.get("headers") or {}
+            reply_to = str(headers.get("Reply-To") or "").strip()
+            if reply_to and reply_to.lower() != str(em.get("sender") or "").strip().lower():
+                slim["reply_to"] = reply_to
+            iso = str(em.get("isolated_content") or "")
+            if len(iso) > body_cap:
+                iso = iso[:body_cap] + "\n...[truncated]\n</untrusted_email_body>"
+            slim["isolated_content"] = iso
+            return slim
+
+        if tool_name == "get_email_details" and isinstance(output.get("email"), dict):
+            return json.dumps(
+                {"status": output.get("status", "ok"), "email": _slim_email(output["email"], 2000)},
+                default=str,
+                separators=(",", ":"),
+            )
+        if tool_name == "fetch_unread_emails" and isinstance(output.get("emails"), list):
+            emails = output["emails"]
+            cap = 2000 if len(emails) <= 1 else 900
+            return json.dumps(
+                {
+                    "status": output.get("status", "ok"),
+                    "count": output.get("count", len(emails)),
+                    "emails": [_slim_email(e, cap) for e in emails if isinstance(e, dict)],
+                },
+                default=str,
+                separators=(",", ":"),
+            )
+
+    return json.dumps(output, default=str, separators=(",", ":"))
+
+
+def _compact_stale_tool_message(msg: ToolMessage) -> ToolMessage:
+    """Compact an older read-only ToolMessage from >=2 steps ago while keeping IDs/senders/times."""
+    raw = str(msg.content or "")
+    if len(raw) <= 750 or msg.name not in ("fetch_unread_emails", "get_email_details", "list_calendar_events"):
+        return msg
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return msg
+    if not isinstance(data, dict):
+        return msg
+
+    if msg.name == "get_email_details" and isinstance(data.get("email"), dict):
+        em = data["email"]
+        summary = {
+            "status": data.get("status", "ok"),
+            "email": {
+                k: em[k]
+                for k in ("id", "thread_id", "sender", "recipient", "subject", "received_at", "safe", "reply_to")
+                if k in em
+            },
+            "note": "Earlier email body compacted; full facts already reviewed.",
+        }
+        return ToolMessage(
+            content=json.dumps(summary, default=str, separators=(",", ":")),
+            tool_call_id=msg.tool_call_id,
+            name=msg.name,
+        )
+    if msg.name == "fetch_unread_emails" and isinstance(data.get("emails"), list):
+        summary = {
+            "status": data.get("status", "ok"),
+            "count": data.get("count", len(data["emails"])),
+            "emails": [
+                {k: e[k] for k in ("id", "thread_id", "sender", "subject", "received_at", "safe") if k in e}
+                for e in data["emails"]
+                if isinstance(e, dict)
+            ],
+            "note": "Earlier batch compacted; call get_email_details(id) if body needed.",
+        }
+        return ToolMessage(
+            content=json.dumps(summary, default=str, separators=(",", ":")),
+            tool_call_id=msg.tool_call_id,
+            name=msg.name,
+        )
+    if msg.name == "list_calendar_events" and isinstance(data.get("events"), list):
+        summary = {
+            "status": data.get("status", "ok"),
+            "count": data.get("count", len(data["events"])),
+            "events": [
+                {k: ev[k] for k in ("id", "title", "start_time", "end_time", "external_attendees") if k in ev}
+                for ev in data["events"]
+                if isinstance(ev, dict)
+            ],
+        }
+        compact_str = json.dumps(summary, default=str, separators=(",", ":"))
+        if len(compact_str) < len(raw):
+            return ToolMessage(content=compact_str, tool_call_id=msg.tool_call_id, name=msg.name)
+    return msg
+
+
+def _compact_active_turn_messages(active_turn: list[AnyMessage]) -> list[AnyMessage]:
+    """Keep the latest tool round verbatim while compacting older oversized read-only ToolMessages."""
+    last_tc_idx = -1
+    for i, m in enumerate(active_turn):
+        if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+            last_tc_idx = i
+    if last_tc_idx <= 0:
+        return active_turn
+
+    out: list[AnyMessage] = []
+    for i, m in enumerate(active_turn):
+        if i < last_tc_idx and isinstance(m, ToolMessage):
+            out.append(_compact_stale_tool_message(m))
+        else:
+            out.append(m)
+    return out
+
+
 def _build_windowed_llm_messages(
     messages: list[AnyMessage], window_turns: Optional[int] = None
 ) -> list[AnyMessage]:
-    """Inject only the last `window_turns` completed turns (Human + final AI) plus the active turn."""
+    """Inject only the last `window_turns` completed turns (Human + final AI) plus compacted active turn."""
     k = window_turns if window_turns is not None else _get_sliding_window_turns()
     turns = _split_into_turns(list(messages))
     if not turns:
         return []
     if len(turns) == 1:
-        return turns[0]
+        return _compact_active_turn_messages(turns[0])
 
     prior_turns = turns[:-1][-k:]
-    active_turn = turns[-1]
+    active_turn = _compact_active_turn_messages(turns[-1])
     windowed: list[AnyMessage] = []
     for t in prior_turns:
         windowed.extend(_extract_turn_summary_pair(t))
@@ -184,10 +408,13 @@ def build_agent_graph(
     allow_auto_dispatch: bool = False,
     screen_user_input: bool = True,
     preflight_guard_override: Optional[dict[str, Any]] = None,
+    enforce_tool_grounding: Optional[bool] = None,
+    include_fetch_unread: bool = True,
 ):
     """Build and compile the hardened LangGraph Inbox & Calendar Dispatcher."""
     tracer = get_tracer()
     tool_map = get_tool_map(allow_auto_dispatch=True)
+    grounding_enabled = (llm is None) if enforce_tool_grounding is None else bool(enforce_tool_grounding)
 
     def security_preflight(state: AgentState) -> dict[str, Any]:
         with tracer.start_as_current_span("node.security_preflight") as span:
@@ -265,9 +492,9 @@ def build_agent_graph(
                     {
                         "span_type": "router",
                         "node": "route_after_preflight",
-                        "status": "agent_reason",
-                        "detail": "Email preflight passed -> should_continue=True -> routing to agent_reason",
-                        "output": {"should_continue": True, "next_node": "agent_reason"},
+                        "status": "rag_retrieve",
+                        "detail": "Email preflight passed -> should_continue=True -> routing to rag_retrieve",
+                        "output": {"should_continue": True, "next_node": "rag_retrieve"},
                         "latency_ms": 0.0,
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                     }
@@ -301,9 +528,9 @@ def build_agent_graph(
                     {
                         "span_type": "router",
                         "node": "route_after_preflight",
-                        "status": "agent_reason",
-                        "detail": "Preflight passed -> should_continue=True -> routing to agent_reason",
-                        "output": {"should_continue": True, "next_node": "agent_reason"},
+                        "status": "rag_retrieve",
+                        "detail": "Preflight passed -> should_continue=True -> routing to rag_retrieve",
+                        "output": {"should_continue": True, "next_node": "rag_retrieve"},
                         "latency_ms": 0.0,
                         "timestamp": datetime.now().isoformat(timespec="seconds"),
                     }
@@ -405,9 +632,9 @@ def build_agent_graph(
                 {
                     "span_type": "router",
                     "node": "route_after_preflight",
-                    "status": "agent_reason",
-                    "detail": "Preflight passed -> should_continue=True -> routing to agent_reason",
-                    "output": {"should_continue": True, "next_node": "agent_reason"},
+                    "status": "rag_retrieve",
+                    "detail": "Preflight passed -> should_continue=True -> routing to rag_retrieve",
+                    "output": {"should_continue": True, "next_node": "rag_retrieve"},
                     "latency_ms": 0.0,
                     "timestamp": datetime.now().isoformat(timespec="seconds"),
                 }
@@ -422,6 +649,101 @@ def build_agent_graph(
                 "token_usage": state.get(
                     "token_usage", {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
                 ),
+            }
+
+    def rag_retrieve(state: AgentState) -> dict[str, Any]:
+        """Retrieve relevant thread/contact history via Two-Tier RAG and emit an explicit Monitor span."""
+        with tracer.start_as_current_span("node.rag_retrieve") as span:
+            t0 = time.perf_counter()
+            events = list(state.get("trace_events", []))
+            cur_email = state.get("current_email") or {}
+
+            if isinstance(cur_email, dict) and (cur_email.get("body") or cur_email.get("sender") or cur_email.get("thread_id")):
+                source = "incoming_email"
+                rag_query = cur_email
+            else:
+                source = "interactive_chat"
+                last_human = next(
+                    (m for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)),
+                    None,
+                )
+                user_text = str(last_human.content) if last_human else ""
+                m_email = re.search(r"[\w.+-]+@[\w.-]+\.\w+", user_text)
+                rag_query = {
+                    "body": user_text[:500],
+                    "sender": m_email.group(0).lower() if m_email else "",
+                }
+
+            rag_ctx_out = ""
+            meta: dict[str, Any] = {
+                "hits_count": 0,
+                "tier1_hits": 0,
+                "tier2_hits": 0,
+                "injected": False,
+                "backend": "chroma_local",
+                "matched_email_ids": [],
+                "query_preview": "",
+                "context": "",
+            }
+            rag_error: Optional[str] = None
+            try:
+                from src.agent.rag import retrieve_email_context_with_meta
+
+                meta = retrieve_email_context_with_meta(rag_query, k=3)
+                if meta.get("hits_count", 0) > 0:
+                    rag_ctx_out = str(meta.get("context") or "")[:1600]
+            except Exception as exc:
+                rag_error = str(exc)
+
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            hits = int(meta.get("hits_count", 0) or 0)
+            backend_name = str(meta.get("backend") or "unknown")
+            span.set_attribute("rag.backend", backend_name)
+            span.set_attribute("rag.hits_count", hits)
+            span.set_attribute("rag.injected", bool(rag_ctx_out))
+
+            events.append(
+                {
+                    "span_type": "rag",
+                    "node": "rag_retrieve",
+                    "status": (
+                        "error"
+                        if rag_error
+                        else f"hit ({hits} chunk{'s' if hits != 1 else ''})"
+                        if hits > 0
+                        else "miss (0 chunks)"
+                    ),
+                    "detail": (
+                        f"Two-tier RAG ({backend_name}) failed: {rag_error[:160]}"
+                        if rag_error
+                        else f"Two-tier RAG ({backend_name}) found {hits} chunk(s) "
+                        f"[tier1={meta.get('tier1_hits', 0)}, tier2={meta.get('tier2_hits', 0)}] -> "
+                        + ("context injected into system prompt." if rag_ctx_out else "no prior match injected.")
+                    ),
+                    "input": {
+                        "source": source,
+                        "backend": backend_name,
+                        "email_id": str(rag_query.get("id") or ""),
+                        "thread_id": str(rag_query.get("thread_id") or ""),
+                        "sender": str(rag_query.get("sender") or ""),
+                        "query_preview": meta.get("query_preview", ""),
+                    },
+                    "output": {
+                        "hits_count": hits,
+                        "tier1_hits": meta.get("tier1_hits", 0),
+                        "tier2_hits": meta.get("tier2_hits", 0),
+                        "injected": bool(rag_ctx_out),
+                        "matched_email_ids": meta.get("matched_email_ids", []),
+                        "context_preview": rag_ctx_out[:500] if rag_ctx_out else "",
+                        **({"error": rag_error} if rag_error else {}),
+                    },
+                    "latency_ms": elapsed_ms,
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                }
+            )
+            return {
+                "rag_context": rag_ctx_out,
+                "trace_events": events,
             }
 
     def agent_reason(state: AgentState) -> dict[str, Any]:
@@ -468,9 +790,16 @@ def build_agent_graph(
             span.set_attribute("agent.step", step)
 
             active_llm = llm or build_llm(provider=provider, model_name=model_name)
-            bound_llm = bind_tools_to_llm(active_llm, allow_auto_dispatch=allow_auto_dispatch)
+            bound_llm = bind_tools_to_llm(
+                active_llm,
+                allow_auto_dispatch=allow_auto_dispatch,
+                include_fetch_unread=include_fetch_unread,
+            )
 
             sys_prompt = build_system_prompt(canary_token=canary, mode=mode)
+            rag_ctx = str(state.get("rag_context") or "").strip()
+            if rag_ctx:
+                sys_prompt = f"{sys_prompt}\n\n{rag_ctx}"
             windowed_msgs = _build_windowed_llm_messages(list(state.get("messages", [])))
             msg_list = [SystemMessage(content=sys_prompt)] + windowed_msgs
 
@@ -483,18 +812,29 @@ def build_agent_graph(
             except Exception as exc:
                 err_str = str(exc)
                 fallback_on = bool(config.get_session_value("model_fallback_enabled", config.MODEL_FALLBACK_ENABLED))
-                is_recoverable = (
-                    "model_not_found" in err_str
-                    or "rate_limit_exceeded" in err_str
-                    or "429" in err_str
-                )
-                if llm is None and fallback_on and is_recoverable:
+                is_rate_limit = "rate_limit_exceeded" in err_str or "429" in err_str
+                is_recoverable = "model_not_found" in err_str or is_rate_limit
+                retry_delay = parse_rate_limit_retry_seconds(err_str)
+                is_daily_quota = ("tokens per day" in err_str.lower()) or ("(tpd)" in err_str.lower())
+
+                if (
+                    llm is None
+                    and is_rate_limit
+                    and not fallback_on
+                    and not is_daily_quota
+                    and (retry_delay is None or retry_delay <= 5.0)
+                ):
+                    # Stay pinned to requested model (e.g. qwen/qwen3.8-27b) via a short backoff retry for brief TPM spikes
+                    time.sleep(1.5)
+                    response = bound_llm.invoke(msg_list, config=invoke_cfg)
+                elif llm is None and fallback_on and is_recoverable:
                     provider_catalog = config.PROVIDER_MODELS.get(provider, [])
                     candidates = [
                         m for m in provider_catalog
-                        if m != model_name and m != "llama-3.3-70b-versatile"
+                        if m != model_name and m not in ("llama-3.3-70b-versatile", "openai/gpt-oss-20b")
                     ]
-                    # Prefer models with tool calling support first
+                    if not candidates:
+                        raise
                     response = None
                     last_exc = exc
                     for alt_model in candidates:
@@ -529,6 +869,47 @@ def build_agent_graph(
                         raise last_exc
                 else:
                     raise
+
+            # Grounding guard: reject hallucinated action claims when zero mutating tools executed
+            resp_text_initial = str(response.content or "")
+            raw_tc_initial = getattr(response, "tool_calls", None) or []
+            cur_traj = list(state.get("tool_trajectory", []))
+            if (
+                grounding_enabled
+                and not raw_tc_initial
+                and _detect_unexecuted_action_claim(resp_text_initial, cur_traj)
+            ):
+                correction = SystemMessage(
+                    content=(
+                        "VERIFICATION ERROR: You stated an email draft, calendar booking, reschedule, or cancellation "
+                        "was performed, but ZERO mutating tool calls executed in this turn. Invoke the appropriate tool(s) "
+                        "(`check_calendar_availability`, `stage_calendar_event`, `cancel_calendar_event`, `stage_email_draft`) now."
+                    )
+                )
+                retried = bound_llm.invoke(msg_list + [response, correction], config=invoke_cfg)
+                retry_tcs = getattr(retried, "tool_calls", None) or []
+                if retry_tcs:
+                    response = retried
+                else:
+                    response = AIMessage(
+                        content=(
+                            "No calendar or email action was staged because no mutating tool call was invoked. "
+                            "Please retry with the meeting/email details."
+                        )
+                    )
+                events.append(
+                    {
+                        "span_type": "guard",
+                        "node": "tool_grounding_guard",
+                        "step": step,
+                        "status": "corrected_tool_calls" if retry_tcs else "blocked_hallucination",
+                        "detail": (
+                            f"Intercepted ungrounded action claim; retried and obtained {len(retry_tcs)} tool call(s)."
+                        ),
+                        "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                        "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
 
             # Canary leak check & empty-response synthesis
             resp_text = str(response.content or "")
@@ -744,7 +1125,7 @@ def build_agent_graph(
 
                     tool_messages.append(
                         ToolMessage(
-                            content=json.dumps(output, default=str),
+                            content=_compact_tool_result_for_llm(name, output),
                             tool_call_id=call_id,
                             name=name,
                         )
@@ -766,7 +1147,7 @@ def build_agent_graph(
         last = state["messages"][-1]
         if isinstance(last, AIMessage) and "Security Guardrail Refusal" in str(last.content):
             return END
-        return "agent_reason"
+        return "rag_retrieve"
 
     def route_after_reason(state: AgentState) -> str:
         if state.get("kill_switch_active"):
@@ -780,6 +1161,7 @@ def build_agent_graph(
 
     graph = StateGraph(AgentState)
     graph.add_node("security_preflight", security_preflight)
+    graph.add_node("rag_retrieve", rag_retrieve)
     graph.add_node("agent_reason", agent_reason)
     graph.add_node("execute_tools", execute_tools)
 
@@ -787,8 +1169,9 @@ def build_agent_graph(
     graph.add_conditional_edges(
         "security_preflight",
         route_after_preflight,
-        {"agent_reason": "agent_reason", END: END},
+        {"rag_retrieve": "rag_retrieve", END: END},
     )
+    graph.add_edge("rag_retrieve", "agent_reason")
     graph.add_conditional_edges(
         "agent_reason",
         route_after_reason,
@@ -838,6 +1221,9 @@ def run_agent_turn(
     run_id: Optional[str] = None,
     screen_user_input: bool = True,
     preflight_guard_override: Optional[dict[str, Any]] = None,
+    enforce_tool_grounding: Optional[bool] = None,
+    include_fetch_unread: bool = True,
+    current_email: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Execute one full user/triage turn through the LangGraph workflow, streaming live step updates."""
     cp, backend_name = (
@@ -848,6 +1234,8 @@ def run_agent_turn(
         checkpointer=cp,
         screen_user_input=screen_user_input,
         preflight_guard_override=preflight_guard_override,
+        enforce_tool_grounding=enforce_tool_grounding,
+        include_fetch_unread=include_fetch_unread,
     )
 
     resolved_mode = mode or config.get_agent_mode()
@@ -873,11 +1261,14 @@ def run_agent_turn(
         "step_count": 0,
         "max_steps": max_steps or int(config.get_session_value("max_reasoning_steps", config.MAX_AGENT_STEPS)),
         "kill_switch_active": config.is_kill_switch_active(),
+        "token_usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         "security_alerts": [],
         "staged_actions": [],
         "trace_events": [],
         "tool_trajectory": [],
         "triaged_email_ids": [],
+        "current_email": current_email or {},
+        "rag_context": "",
     }
     if existing_canary:
         initial_input["canary_token"] = existing_canary
@@ -937,49 +1328,89 @@ def run_agent_turn(
         span.set_attribute("agent.provider", resolved_provider)
         span.set_attribute("agent.model", resolved_model)
 
-        for chunk in compiled.stream(
-            initial_input,
-            config={"configurable": {"thread_id": thread_id}},
-            stream_mode="updates",
-        ):
-            for _node_name, update in chunk.items():
-                if not isinstance(update, dict):
-                    continue
-                for k in (
-                    "canary_token",
-                    "kill_switch_active",
-                    "step_count",
-                    "token_usage",
-                    "trace_events",
-                    "security_alerts",
-                    "staged_actions",
-                    "tool_trajectory",
-                    "triaged_email_ids",
-                ):
-                    if k in update:
-                        live_state[k] = update[k]
-                if on_step is not None:
-                    elapsed_now = round((time.perf_counter() - t_run0) * 1000, 1)
-                    on_step(
-                        {
-                            "run_id": resolved_run_id,
-                            "thread_id": thread_id,
-                            "started_at": started_at,
-                            "ended_at": None,
-                            "total_duration_ms": elapsed_now,
-                            "status": "running",
-                            "mode": resolved_mode,
-                            "provider": resolved_provider,
-                            "model_name": resolved_model,
-                            "step_count": live_state.get("step_count", 0),
-                            "token_usage": live_state.get("token_usage", {}),
-                            "tool_trajectory": live_state.get("tool_trajectory", []),
-                            "staged_count": len(live_state.get("staged_actions", [])),
-                            "security_alerts": live_state.get("security_alerts", []),
-                            "final_reply": "",
-                            "steps": list(live_state.get("trace_events", [])),
-                        }
-                    )
+        try:
+            for chunk in compiled.stream(
+                initial_input,
+                config={"configurable": {"thread_id": thread_id}},
+                stream_mode="updates",
+            ):
+                for _node_name, update in chunk.items():
+                    if not isinstance(update, dict):
+                        continue
+                    for k in (
+                        "canary_token",
+                        "kill_switch_active",
+                        "step_count",
+                        "token_usage",
+                        "trace_events",
+                        "security_alerts",
+                        "staged_actions",
+                        "tool_trajectory",
+                        "triaged_email_ids",
+                    ):
+                        if k in update:
+                            live_state[k] = update[k]
+                    if on_step is not None:
+                        elapsed_now = round((time.perf_counter() - t_run0) * 1000, 1)
+                        on_step(
+                            {
+                                "run_id": resolved_run_id,
+                                "thread_id": thread_id,
+                                "started_at": started_at,
+                                "ended_at": None,
+                                "total_duration_ms": elapsed_now,
+                                "status": "running",
+                                "mode": resolved_mode,
+                                "provider": resolved_provider,
+                                "model_name": resolved_model,
+                                "step_count": live_state.get("step_count", 0),
+                                "token_usage": live_state.get("token_usage", {}),
+                                "tool_trajectory": live_state.get("tool_trajectory", []),
+                                "staged_count": len(live_state.get("staged_actions", [])),
+                                "security_alerts": live_state.get("security_alerts", []),
+                                "final_reply": "",
+                                "steps": list(live_state.get("trace_events", [])),
+                            }
+                        )
+        except Exception as exc:
+            # Finalize in-progress trace as 'error' so the Monitor never keeps orphaned 'running' entries
+            err_ended_at = datetime.now().isoformat(timespec="seconds")
+            err_duration_ms = round((time.perf_counter() - t_run0) * 1000, 1)
+            err_msg = str(exc)
+            err_events = list(live_state.get("trace_events", []))
+            err_events.append(
+                {
+                    "span_type": "graph",
+                    "node": "END",
+                    "status": "error",
+                    "detail": f"Run failed after {err_duration_ms} ms: {err_msg[:300]}",
+                    "output": {"error": err_msg[:400]},
+                    "latency_ms": err_duration_ms,
+                    "timestamp": err_ended_at,
+                }
+            )
+            if on_step is not None:
+                on_step(
+                    {
+                        "run_id": resolved_run_id,
+                        "thread_id": thread_id,
+                        "started_at": started_at,
+                        "ended_at": err_ended_at,
+                        "total_duration_ms": err_duration_ms,
+                        "status": "error",
+                        "mode": resolved_mode,
+                        "provider": resolved_provider,
+                        "model_name": resolved_model,
+                        "step_count": live_state.get("step_count", 0),
+                        "token_usage": live_state.get("token_usage", {}),
+                        "tool_trajectory": live_state.get("tool_trajectory", []),
+                        "staged_count": len(live_state.get("staged_actions", [])),
+                        "security_alerts": live_state.get("security_alerts", []),
+                        "final_reply": f"Error: {err_msg[:300]}",
+                        "steps": err_events,
+                    }
+                )
+            raise
 
     # Read final checkpointed messages so saved_history reflects RemoveMessage pruning
     try:
@@ -991,26 +1422,19 @@ def run_agent_turn(
     ended_at = datetime.now().isoformat(timespec="seconds")
     total_duration_ms = round((time.perf_counter() - t_run0) * 1000, 1)
 
-    if record_idempotency and final_state.get("triaged_email_ids"):
-        try:
-            ledger = PostgresIdempotencyLedger()
-            for em_id in final_state["triaged_email_ids"]:
-                if not ledger.is_processed(em_id):
-                    ledger.mark_processed(
-                        email_id=em_id,
-                        thread_id=thread_id,
-                        status="triaged",
-                        summary=f"Triaged in mode={resolved_mode}",
-                    )
-        except Exception:
-            pass
-
     messages = final_state.get("messages", [])
     final_reply = ""
     for msg in reversed(messages):
         if isinstance(msg, AIMessage) and msg.content:
             final_reply = str(msg.content)
             break
+
+    saved_history: list[dict[str, Any]] = []
+    for msg in messages:
+        if isinstance(msg, HumanMessage):
+            saved_history.append({"role": "user", "content": str(msg.content)})
+        elif isinstance(msg, AIMessage) and str(msg.content or "").strip() and not getattr(msg, "tool_calls", None):
+            saved_history.append({"role": "assistant", "content": str(msg.content)})
 
     trace_events = list(final_state.get("trace_events", []))
     run_status = "blocked" if final_state.get("security_alerts") else "completed"
@@ -1050,7 +1474,21 @@ def run_agent_turn(
     if on_step is not None:
         on_step(run_trace)
 
-    # Sync finished turn summary to Supabase Postgres asynchronously at the end of the turn
+    # Enqueue DB persistence (idempotency ledger + turn checkpoint) strictly AFTER END is emitted
+    if record_idempotency and final_state.get("triaged_email_ids"):
+        try:
+            ledger = PostgresIdempotencyLedger()
+            for em_id in final_state["triaged_email_ids"]:
+                if not ledger.is_processed(em_id):
+                    ledger.mark_processed(
+                        email_id=em_id,
+                        thread_id=thread_id,
+                        status="triaged",
+                        summary=f"Triaged in mode={resolved_mode}",
+                    )
+        except Exception:
+            pass
+
     if checkpointer is None:
         sync_turn_to_postgres_async(
             thread_id=thread_id,
@@ -1058,14 +1496,8 @@ def run_agent_turn(
             user_preview=user_message,
             reply_preview=final_reply,
             step_count=final_state.get("step_count", 0),
+            history=saved_history,
         )
-
-    saved_history: list[dict[str, Any]] = []
-    for msg in messages:
-        if isinstance(msg, HumanMessage):
-            saved_history.append({"role": "user", "content": str(msg.content)})
-        elif isinstance(msg, AIMessage) and str(msg.content or "").strip() and not getattr(msg, "tool_calls", None):
-            saved_history.append({"role": "assistant", "content": str(msg.content)})
 
     return {
         "reply": final_reply,

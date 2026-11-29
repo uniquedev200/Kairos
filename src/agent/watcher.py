@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from src import config
-from src.agent.graph import run_agent_turn
+from src.agent.graph import parse_rate_limit_retry_seconds, run_agent_turn
 from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
 from src.security.guard import screen_prompt_injection
 from src.services.live_stubs import LiveConfigurationError
@@ -21,10 +21,15 @@ class AutonomousInboxWatcher:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._process_lock = threading.Lock()
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._ledger: Optional[PostgresIdempotencyLedger] = None
+
+        self._rate_limit_until: float = 0.0
+        self._email_cooldown_until: dict[str, float] = {}
+        self._email_attempt_count: dict[str, int] = {}
 
         self.running: bool = False
         self.state: str = "idle"  # idle | scanning | processing | paused_kill_switch | paused | error
@@ -41,17 +46,26 @@ class AutonomousInboxWatcher:
         self.chat_turn_meta: dict[str, list[dict[str, Any]]] = {}
 
     def _get_ledger(self) -> PostgresIdempotencyLedger:
-        if self._ledger is None:
-            self._ledger = PostgresIdempotencyLedger()
+        active_mode = config.get_agent_mode()
+        if self._ledger is None or self._ledger.mode != active_mode:
+            self._ledger = PostgresIdempotencyLedger(mode=active_mode)
         return self._ledger
 
-    def _append_activity(self, kind: str, title: str, detail: str, email_id: Optional[str] = None, meta: Optional[dict[str, Any]] = None) -> None:
+    def _append_activity(
+        self,
+        kind: str,
+        title: str,
+        detail: str,
+        email_id: Optional[str] = None,
+        meta: Optional[dict[str, Any]] = None,
+        timestamp: Optional[str] = None,
+    ) -> None:
         with self._lock:
             self.activity_log.insert(
                 0,
                 {
                     "id": f"evt_{int(time.time() * 1000)}_{len(self.activity_log)}",
-                    "timestamp": datetime.now().isoformat(timespec="seconds"),
+                    "timestamp": timestamp or datetime.now().isoformat(timespec="seconds"),
                     "kind": kind,
                     "title": title,
                     "detail": detail,
@@ -70,6 +84,8 @@ class AutonomousInboxWatcher:
                 # MockSandboxService starts fresh each server boot; clear stale demo ledger & rotate boot_id
                 self._get_ledger().clear()
                 self.boot_id = uuid.uuid4().hex[:8]
+            else:
+                self.restore_live_state()
             self._stop_event.clear()
             self.running = True
             self._thread = threading.Thread(
@@ -99,9 +115,35 @@ class AutonomousInboxWatcher:
         """Wake the background watcher immediately (e.g., when a new email is injected)."""
         self._wake_event.set()
 
-    def clear_runtime_logs(self) -> None:
-        """Reset activity logs, trace buffer, and idempotency ledger (used on sandbox reset)."""
+    def restore_live_state(self) -> None:
+        """Restore persisted live processed email count & clear transient demo logs when switching to Live."""
+        live_ledger = PostgresIdempotencyLedger(mode="live")
+        records = live_ledger.list_processed()
         with self._lock:
+            self._ledger = live_ledger
+            self._rate_limit_until = 0.0
+            self._email_cooldown_until.clear()
+            self._email_attempt_count.clear()
+            self.activity_log.clear()
+            self.trace_events.clear()
+            self.run_traces.clear()
+            self.security_alerts.clear()
+            self.emails_processed_count = len(records)
+            self.last_error = None
+            if records:
+                self._append_activity(
+                    "system",
+                    "Restored Idempotency Ledger",
+                    f"Loaded {len(records)} previously processed email ID(s) into Live Monitor → Processed Emails; they are skipped and will not re-run on startup.",
+                    meta={"restored_count": len(records)},
+                )
+
+    def clear_runtime_logs(self) -> None:
+        """Reset activity logs, trace buffer, and demo ledger (preserving persistent live ledger)."""
+        with self._lock:
+            self._rate_limit_until = 0.0
+            self._email_cooldown_until.clear()
+            self._email_attempt_count.clear()
             self.activity_log.clear()
             self.trace_events.clear()
             self.run_traces.clear()
@@ -110,7 +152,7 @@ class AutonomousInboxWatcher:
             self.emails_processed_count = 0
             self.last_error = None
             self.boot_id = uuid.uuid4().hex[:8]
-        self._get_ledger().clear()
+        PostgresIdempotencyLedger(mode="demo").clear()
 
     def record_chat_meta(self, thread_id: str, meta: dict[str, Any]) -> None:
         """Store per-turn Chain-of-Thought metadata for tab switches & reloads."""
@@ -165,11 +207,19 @@ class AutonomousInboxWatcher:
             }
             freq = str(config.get_session_value("auto_triage_frequency", "Real-Time (3s Auto-Watch)"))
             interval = interval_map.get(freq, float(config.get_session_value("poll_interval_seconds", 3.0)))
-            self._wake_event.wait(timeout=max(1.0, interval))
+            wait_seconds = max(1.0, interval)
+            now_epoch = time.time()
+            if self._rate_limit_until > now_epoch:
+                wait_seconds = max(wait_seconds, min(60.0, self._rate_limit_until - now_epoch))
+            self._wake_event.wait(timeout=wait_seconds)
             self._wake_event.clear()
 
     def process_pending_emails(self, llm: Optional[Any] = None) -> list[dict[str, Any]]:
         """Scan unread emails and autonomously process each unprocessed email up to HITL."""
+        with self._process_lock:
+            return self._process_pending_emails_locked(llm=llm)
+
+    def _process_pending_emails_locked(self, llm: Optional[Any] = None) -> list[dict[str, Any]]:
         if config.is_kill_switch_active():
             with self._lock:
                 self.state = "paused_kill_switch"
@@ -179,6 +229,13 @@ class AutonomousInboxWatcher:
         if not bool(config.get_session_value("auto_monitor_enabled", True)):
             with self._lock:
                 self.state = "paused"
+                self.last_scan_at = datetime.now().isoformat(timespec="seconds")
+            return []
+
+        now_epoch = time.time()
+        if llm is None and now_epoch < self._rate_limit_until:
+            with self._lock:
+                self.state = "rate_limited"
                 self.last_scan_at = datetime.now().isoformat(timespec="seconds")
             return []
 
@@ -198,10 +255,17 @@ class AutonomousInboxWatcher:
                 self.last_error = str(exc)
             return []
 
-        pending = [em for em in unread if not ledger.is_processed(em["id"])]
+        unprocessed = [em for em in unread if not ledger.is_processed(em["id"])]
+        if llm is None:
+            pending = [
+                em for em in unprocessed if now_epoch >= self._email_cooldown_until.get(em["id"], 0.0)
+            ]
+        else:
+            pending = unprocessed
+
         if not pending:
             with self._lock:
-                self.state = "idle"
+                self.state = "cooldown" if (unprocessed and llm is None) else "idle"
                 self.cycles_completed += 1
             return []
 
@@ -305,32 +369,81 @@ class AutonomousInboxWatcher:
 
             isolated_mail = wrap_untrusted_email(email)
             prompt = (
-                f"Process this newly arrived email (email_id={email_id}, thread_id={email.get('thread_id')}). "
-                f"If it requests a meeting, call `check_calendar_availability(start_time, end_time)` first, "
-                f"then stage into HITL (`stage_calendar_event` and/or `stage_email_draft`). Stop at HITL approval.\n\n"
+                f"Pre-loaded incoming email (already fetched & pre-screened safe; do NOT call `get_email_details`):\n"
+                f"email_id={email_id} | thread_id={email.get('thread_id')} | from={email.get('sender')} | received_at={email.get('received_at')}\n"
+                f"If no meeting or reply action is needed, reply briefly with no tools. "
+                f"If it requests/reschedules a meeting, call `check_calendar_availability` (or `list_calendar_events` if finding an existing event to move), then stage HITL actions.\n\n"
                 f"{isolated_mail}"
             )
             run_id = f"run_auto_{int(time.time() * 1000)}_{email_id}"
             title = f"Auto-Triage: {email_id} ({email.get('sender')})"
             trigger = f"auto_watcher:{email_id}"
-            res = run_agent_turn(
-                user_message=prompt,
-                thread_id=f"auto-{email_id}",
-                mode=mode,
-                llm=llm,
-                max_steps=6,
-                record_idempotency=False,
-                run_id=run_id,
-                screen_user_input=False,
-                preflight_guard_override={
-                    "email_id": email_id,
-                    "is_safe": guard.is_safe,
-                    "risk_score": guard.risk_score,
-                    "detector": guard.detector,
-                    "reason": guard.reason,
-                },
-                on_step=lambda rt, _t=title, _tr=trigger: self.upsert_run_trace(rt, title=_t, trigger=_tr),
-            )
+            attempt = self._email_attempt_count.get(email_id, 1)
+            auto_thread_id = f"auto-{email_id}" if attempt == 1 else f"auto-{email_id}-r{attempt}"
+            try:
+                res = run_agent_turn(
+                    user_message=prompt,
+                    thread_id=auto_thread_id,
+                    mode=mode,
+                    llm=llm,
+                    max_steps=6,
+                    record_idempotency=False,
+                    run_id=run_id,
+                    screen_user_input=False,
+                    include_fetch_unread=False,
+                    current_email=email,
+                    preflight_guard_override={
+                        "email_id": email_id,
+                        "is_safe": guard.is_safe,
+                        "risk_score": guard.risk_score,
+                        "detector": guard.detector,
+                        "reason": guard.reason,
+                    },
+                    on_step=lambda rt, _t=title, _tr=trigger: self.upsert_run_trace(rt, title=_t, trigger=_tr),
+                )
+            except Exception as exc:
+                err_str = str(exc)
+                err_lower = err_str.lower()
+                is_rate_limit = "rate_limit_exceeded" in err_lower or "429" in err_str
+                now_ts = time.time()
+                if is_rate_limit:
+                    parsed_delay = parse_rate_limit_retry_seconds(err_str)
+                    cooldown_s = max(30.0, parsed_delay if parsed_delay is not None else 60.0)
+                    with self._lock:
+                        self._email_attempt_count[email_id] = attempt + 1
+                        self._rate_limit_until = now_ts + cooldown_s
+                        self._email_cooldown_until[email_id] = now_ts + cooldown_s
+                        self.current_email_id = None
+                        self.state = "rate_limited"
+                        self.last_error = err_str
+                        self.cycles_completed += 1
+                    self._append_activity(
+                        "error",
+                        f"Rate Limit Cooldown ({int(cooldown_s)}s)",
+                        f"Paused auto-scans for {email_id} after 429 quota error: {err_str[:220]}",
+                        email_id=email_id,
+                        meta={"cooldown_seconds": cooldown_s, "attempt": attempt},
+                    )
+                    return processed_results
+
+                backoff_s = min(300.0, 15.0 * (2 ** min(4, attempt - 1)))
+                with self._lock:
+                    self._email_attempt_count[email_id] = attempt + 1
+                    self._email_cooldown_until[email_id] = now_ts + backoff_s
+                    self.current_email_id = None
+                    self.state = "error"
+                    self.last_error = err_str
+                self._append_activity(
+                    "error",
+                    f"Watcher Error ({email_id}, backoff {int(backoff_s)}s)",
+                    err_str[:240],
+                    email_id=email_id,
+                    meta={"cooldown_seconds": backoff_s, "attempt": attempt},
+                )
+                continue
+
+            self._email_cooldown_until.pop(email_id, None)
+            self._email_attempt_count.pop(email_id, None)
 
             staged_items = res.get("staged_actions", [])
             staged_count = len(staged_items)
@@ -362,14 +475,31 @@ class AutonomousInboxWatcher:
             else:
                 clean_summary = "; ".join(parts) + " — awaiting HITL approval."
 
+            summary_with_sender = (
+                f"[{email.get('sender', '')}] {email.get('subject', '')} — {clean_summary}"
+            )
             ledger.mark_processed(
                 email_id=email_id,
                 thread_id=f"auto-{email_id}",
                 status=status_label,
-                summary=clean_summary[:180],
+                summary=summary_with_sender[:180],
             )
+            if not config._running_under_pytest():
+                try:
+                    from src.agent.rag import ingest_verified_email
+
+                    ingest_verified_email(email)
+                except Exception:
+                    pass
             if mode == "demo":
                 get_mock_service().mark_email_read(email_id)
+            elif staged_count > 0:
+                try:
+                    from src.services.google_live import get_google_live_service
+
+                    get_google_live_service().invalidate_cache(trigger_bg=True)
+                except Exception:
+                    pass
 
             with self._lock:
                 self.trace_events.extend(res.get("trace_events", []))
@@ -418,6 +548,11 @@ class AutonomousInboxWatcher:
                 "current_email_id": self.current_email_id,
                 "last_scan_at": self.last_scan_at,
                 "last_error": self.last_error,
+                "rate_limit_until": (
+                    datetime.fromtimestamp(self._rate_limit_until).isoformat(timespec="seconds")
+                    if self._rate_limit_until > time.time()
+                    else None
+                ),
                 "cycles_completed": self.cycles_completed,
                 "emails_processed_count": self.emails_processed_count,
                 "boot_id": self.boot_id,

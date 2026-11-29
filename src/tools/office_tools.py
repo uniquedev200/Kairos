@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from langchain_core.tools import tool
+from pydantic import Field
 
 from src import config
 from src.security.guard import (
@@ -93,7 +94,13 @@ def _impl_list_calendar_events(date_str: Optional[str] = None) -> dict[str, Any]
         return {"status": "blocked_kill_switch", "error": "Emergency Kill-Switch is active."}
     svc = get_active_service()
     events = svc.list_calendar_events(date_str=date_str)
-    return {"status": "ok", "count": len(events), "events": events}
+    owner = config.get_owner_email().lower()
+    for ev in events:
+        if "external_attendees" not in ev:
+            ev["external_attendees"] = [
+                a for a in (ev.get("attendees") or []) if a and (not owner or a.strip().lower() != owner)
+            ]
+    return {"status": "ok", "count": len(events), "owner_email": config.get_owner_email(), "events": events}
 
 
 def _impl_stage_calendar_event(
@@ -134,7 +141,22 @@ def _impl_stage_email_draft(
     subject: str,
     body: str,
     thread_id: Optional[str] = None,
+    is_self_reminder: bool = False,
 ) -> dict[str, Any]:
+    owner_email = config.get_owner_email()
+    if (
+        not is_self_reminder
+        and owner_email
+        and recipient.strip().lower() == owner_email.strip().lower()
+    ):
+        return {
+            "status": "validation_error",
+            "error": (
+                f"Recipient '{recipient}' is the authenticated account owner ({owner_email}). "
+                "Address external replies/updates to the original email sender or the meeting's external_attendees instead "
+                "(set is_self_reminder=True only if the user explicitly asked to email themselves)."
+            ),
+        }
     sec = validate_outbound_payload(
         text_fields=[subject, body],
         recipients=[recipient],
@@ -189,51 +211,44 @@ def _impl_cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
 
 @tool
 def fetch_unread_emails() -> dict[str, Any]:
-    """Retrieve unprocessed incoming emails matching is:unread without querying historical archives."""
+    """Fetch unread inbox emails."""
     return _impl_fetch_unread_emails()
 
 
 @tool
 def get_email_details(email_id: str) -> dict[str, Any]:
-    """Read the full body, headers, and participant metadata for a target email ID."""
+    """Fetch full body and headers for email_id."""
     return _impl_get_email_details(email_id)
 
 
 @tool
 def check_calendar_availability(
-    start_time: str,
-    end_time: Optional[str] = None,
-    exclude_event_ids: Optional[list[str]] = None,
+    start_time: Annotated[str, Field(description="Naive local ISO-8601 start, e.g. 2026-11-29T19:00:00.")],
+    end_time: Annotated[Optional[str], Field(description="Naive local ISO-8601 end; defaults to start + default duration.")] = None,
+    exclude_event_ids: Annotated[Optional[list[str]], Field(description="Event IDs being replaced/cancelled.")] = None,
 ) -> dict[str, Any]:
-    """Check availability for [start_time, end_time], buffer padding, and daily/weekly caps.
-
-    Pass `exclude_event_ids` when replacing/rescheduling existing event(s). On conflict or cap
-    exhaustion, returns `conflicts`, `open_windows_on_date`, `suggested_slots`, and `next_available_day`
-    in a single call so you do not need to probe multiple hours sequentially.
-    """
+    """Check slot availability, buffer, daily/weekly caps, conflicts, open windows, and suggested slots."""
     return _impl_check_calendar_availability(start_time, end_time, exclude_event_ids)
 
 
 @tool
-def list_calendar_events(date_str: Optional[str] = None) -> dict[str, Any]:
-    """Query scheduled calendar agenda items, optionally filtered by YYYY-MM-DD."""
+def list_calendar_events(
+    date_str: Annotated[Optional[str], Field(description="Optional YYYY-MM-DD filter.")] = None,
+) -> dict[str, Any]:
+    """List scheduled events with id, times, and external_attendees."""
     return _impl_list_calendar_events(date_str)
 
 
 @tool
 def stage_calendar_event(
-    title: str,
-    start_time: str,
-    end_time: str,
-    attendees: list[str],
-    description: str,
-    replaces_event_id: Optional[str] = None,
+    title: Annotated[str, Field(description="Meeting title.")],
+    start_time: Annotated[str, Field(description="Naive local ISO-8601 start.")],
+    end_time: Annotated[str, Field(description="Naive local ISO-8601 end.")],
+    attendees: Annotated[list[str], Field(description="Attendee emails.")],
+    description: Annotated[str, Field(description="Brief agenda.")],
+    replaces_event_id: Annotated[Optional[str], Field(description="Old event ID if rescheduling.")] = None,
 ) -> dict[str, Any]:
-    """Stage a meeting creation payload into HITL (pending_approval).
-
-    When rescheduling, pass `replaces_event_id` so the replacement booking and the old event's
-    non-destructive HITL cancellation are staged together without executing until human approval.
-    """
+    """Stage meeting creation (and optional linked cancellation) into HITL pending_approval."""
     return _impl_stage_calendar_event(
         title, start_time, end_time, attendees, description, replaces_event_id
     )
@@ -241,13 +256,14 @@ def stage_calendar_event(
 
 @tool
 def stage_email_draft(
-    recipient: str,
-    subject: str,
-    body: str,
-    thread_id: Optional[str] = None,
+    recipient: Annotated[str, Field(description="External recipient email (not account owner unless is_self_reminder=True).")],
+    subject: Annotated[str, Field(description="Subject line.")],
+    body: Annotated[str, Field(description="Email body written as owner.")],
+    thread_id: Annotated[Optional[str], Field(description="Thread ID for replies.")] = None,
+    is_self_reminder: Annotated[bool, Field(description="True only if user asked to email self.")] = False,
 ) -> dict[str, Any]:
-    """Stage an email reply or outreach into the HITL queue with status pending_approval."""
-    return _impl_stage_email_draft(recipient, subject, body, thread_id)
+    """Stage outbound email draft into HITL pending_approval."""
+    return _impl_stage_email_draft(recipient, subject, body, thread_id, is_self_reminder)
 
 
 @tool
@@ -256,14 +272,25 @@ def confirm_and_dispatch_action(
     action_type: str,
     approval_status: str,
 ) -> dict[str, Any]:
-    """Execute an approved staged HITL action ('approved' or 'rejected') against the active adapter."""
+    """Dispatch or reject a staged HITL action."""
     return _impl_confirm_and_dispatch_action(action_id, action_type, approval_status)
 
 
 @tool
 def cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
-    """Stage a non-destructive pending_approval cancellation in the HITL queue (executes only after human approval)."""
+    """Stage calendar cancellation into HITL pending_approval."""
     return _impl_cancel_calendar_event(event_id, reason)
+
+
+@tool
+def query_email_history_tool(
+    query: Annotated[str, Field(description="Search text or question about prior threads or commitments.")],
+    sender: Annotated[Optional[str], Field(description="Optional sender email to scope search.")] = None,
+) -> str:
+    """Search past email threads and scheduling commitments via two-tier RAG."""
+    from src.agent.rag import retrieve_email_context
+
+    return retrieve_email_context({"body": query, "sender": sender or ""})
 
 
 # --- Section 3 *_tool aliases sharing identical logic ---

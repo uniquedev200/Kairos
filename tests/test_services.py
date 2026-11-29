@@ -97,7 +97,7 @@ def test_hitl_staging_and_dispatch_lifecycle():
     assert svc.get_state_snapshot()["sent_emails"] == []
 
 
-def test_cancel_event_and_live_stubs():
+def test_cancel_event_and_live_stubs(monkeypatch):
     svc = MockSandboxService()
     cancel_staged = svc.cancel_calendar_event("evt_003", "Partner rescheduled")
     assert cancel_staged["status"] == "pending_approval"
@@ -107,6 +107,7 @@ def test_cancel_event_and_live_stubs():
     assert res["status"] == "dispatched"
     assert all(e["id"] != "evt_003" for e in svc.list_calendar_events())
 
+    monkeypatch.setattr("src.services.google_oauth.is_google_oauth_connected", lambda: False)
     live = LiveServiceBundle()
     with pytest.raises(LiveConfigurationError):
         live.fetch_unread_emails()
@@ -445,3 +446,500 @@ def test_reschedule_cap_override_and_single_call_slot_suggestions():
         config.set_session_value("allow_reschedule_override", config.ALLOW_RESCHEDULE_OVERRIDE)
         config.set_session_value("enforce_work_hours", config.ENFORCE_WORK_HOURS)
         config.set_session_value("enforce_working_days", config.ENFORCE_WORKING_DAYS)
+
+
+def test_post_end_postgres_queue_and_google_oauth_endpoints():
+    from fastapi.testclient import TestClient
+    from src.agent.persistence import get_checkpointer, get_postgres_sync_status
+    from src.server import app
+
+    cp, label = get_checkpointer()
+    assert cp is not None
+    assert "memory" in label or "postgres" in label
+    sync_stat = get_postgres_sync_status()
+    assert "queue_depth" in sync_stat
+
+    client = TestClient(app)
+    st = client.get("/api/oauth/google/status")
+    assert st.status_code == 200
+    body = st.json()
+    assert set(body.keys()) <= {"configured", "connected", "email", "scopes", "sync_started_at"}
+    assert "client_secret" not in str(body)
+    assert "client_id" not in str(body)
+    assert "GOCSPX-" not in str(body)
+
+    if body["configured"]:
+        start = client.get("/api/oauth/google/start")
+        assert start.status_code == 200
+        start_body = start.json()
+        assert "accounts.google.com/o/oauth2/v2/auth" in start_body["auth_url"]
+        assert start_body["redirect_uri"].startswith("http://localhost:")
+        assert "0.0.0.0" not in start_body["auth_url"]
+
+
+def test_live_sync_checkpoint_filtering_and_nonblocking_snapshot(monkeypatch):
+    import base64
+    import time
+    from src.services.google_live import GoogleWorkspaceLiveService
+
+    svc = GoogleWorkspaceLiveService()
+    sync_epoch = 1_760_000_000
+
+    monkeypatch.setattr("src.services.google_live.get_live_sync_checkpoint", lambda: sync_epoch)
+    monkeypatch.setattr(svc, "trigger_background_refresh", lambda: None)
+
+    # Non-blocking snapshot must return immediately without triggering sync REST calls
+    snap = svc.get_state_snapshot(force_refresh=False)
+    assert snap["provider"] == "google_workspace_oauth"
+    assert snap["sync_started_at"] == sync_epoch
+
+    old_b64 = base64.urlsafe_b64encode(b"Old historical mail").decode("ascii")
+    new_b64 = base64.urlsafe_b64encode(b"Brand new mail after sync").decode("ascii")
+
+    def _fake_request(method, url, **kwargs):
+        if url.endswith("/messages") and kwargs.get("params", {}).get("q"):
+            assert f"after:{sync_epoch - 120}" in kwargs["params"]["q"]
+            return {"messages": [{"id": "m_old"}, {"id": "m_new"}]}
+        if url.endswith("/messages/m_old"):
+            return {
+                "id": "m_old",
+                "threadId": "t_old",
+                "internalDate": str((sync_epoch - 60) * 1000),
+                "labelIds": ["INBOX", "UNREAD"],
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [{"name": "From", "value": "old@example.com"}, {"name": "Subject", "value": "Old"}],
+                    "body": {"data": old_b64},
+                },
+            }
+        if url.endswith("/messages/m_new"):
+            return {
+                "id": "m_new",
+                "threadId": "t_new",
+                "internalDate": str((sync_epoch + 15) * 1000),
+                "labelIds": ["INBOX", "UNREAD"],
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [{"name": "From", "value": "new@example.com"}, {"name": "Subject", "value": "New"}],
+                    "body": {"data": new_b64},
+                },
+            }
+        return {}
+
+    monkeypatch.setattr(svc, "_request", _fake_request)
+    unread = svc.fetch_unread_emails()
+    assert [m["id"] for m in unread] == ["m_new"]
+    assert unread[0]["body"] == "Brand new mail after sync"
+
+
+def test_self_recipient_validation_and_external_attendees_metadata(monkeypatch):
+    from src.tools.office_tools import list_calendar_events, stage_email_draft
+
+    # Mock owner identity as demo user & test self-recipient guard via explicit tool parameter
+    monkeypatch.setattr("src.config.get_owner_email", lambda mode=None: "me@agentware.ai")
+    bad = stage_email_draft.invoke(
+        {
+            "recipient": "me@agentware.ai",
+            "subject": "Rescheduled Sync",
+            "body": "Moved to 7 PM.",
+        }
+    )
+    assert bad["status"] == "validation_error"
+    assert "external_attendees" in bad["error"]
+
+    # Explicit is_self_reminder=True permits self-reminder emails
+    ok_self = stage_email_draft.invoke(
+        {
+            "recipient": "me@agentware.ai",
+            "subject": "Personal Reminder",
+            "body": "Review slides at 6 PM.",
+            "is_self_reminder": True,
+        }
+    )
+    assert ok_self["status"] == "pending_approval"
+
+    # list_calendar_events returns owner_email and external_attendees cleanly
+    events_res = list_calendar_events.invoke({})
+    assert events_res["owner_email"] == "me@agentware.ai"
+    assert all("external_attendees" in ev for ev in events_res["events"])
+
+
+def test_reschedule_dedup_cancellation_and_410_resilience(monkeypatch):
+    from src.services.google_live import GoogleWorkspaceLiveService
+    from src.services.mock_service import MockSandboxService
+
+    # 1. MockSandboxService deduplicates cancellation when replaces_event_id + cancel_calendar_event both run
+    mock_svc = MockSandboxService()
+    tomorrow = _tomorrow()
+    staged_rebook = mock_svc.stage_calendar_event(
+        title="Moved Standup",
+        start_time=f"{tomorrow}T11:00:00",
+        end_time=f"{tomorrow}T11:30:00",
+        attendees=["eng@agentware.ai"],
+        description="Moved slot",
+        replaces_event_id="evt_001",
+    )
+    cancel_dup = mock_svc.cancel_calendar_event("evt_001", "Already linked")
+    assert cancel_dup["action_id"] == staged_rebook["linked_cancellation"]["action_id"]
+    assert sum(1 for a in mock_svc.hitl_queue if a["action_type"] == "calendar_cancellation") == 1
+
+    # 2. Live Google cancellation treats 410 Gone idempotently & updates cached events optimistically
+    live_svc = GoogleWorkspaceLiveService()
+    live_svc.hitl_queue = [
+        {
+            "action_id": "act_live_c1",
+            "action_type": "calendar_cancellation",
+            "status": "pending_approval",
+            "payload": {"event_id": "g_evt_1", "event_title": "Sync"},
+        }
+    ]
+    live_svc._snapshot_cache = {
+        "emails": [],
+        "drafts": [],
+        "sent_emails": [],
+        "events": [{"id": "g_evt_1", "title": "Sync"}],
+        "hitl_queue": [],
+    }
+    monkeypatch.setattr(live_svc, "_save_hitl", lambda: None)
+    monkeypatch.setattr(live_svc, "trigger_background_refresh", lambda: None)
+
+    def _raise_410(method, url, **kwargs):
+        raise RuntimeError("Google API (410): Resource has been deleted")
+
+    monkeypatch.setattr(live_svc, "_request", _raise_410)
+    res = live_svc.confirm_and_dispatch_action("act_live_c1", "calendar_cancellation", "approved")
+    assert res["status"] == "dispatched"
+    assert res["result"]["status"] == "cancelled"
+    assert live_svc._snapshot_cache["events"] == []
+
+
+def test_clear_upcoming_calendar_events_endpoint():
+    from fastapi.testclient import TestClient
+    from src.server import app
+    from src.services.mock_service import get_mock_service
+
+    svc = get_mock_service()
+    svc.reset_state()
+    config.set_session_value("agent_mode", "demo")
+    assert len(svc.list_calendar_events()) == 3
+
+    client = TestClient(app)
+    resp = client.post("/api/calendar/clear-upcoming?days=4")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["cleared_count"] == 3
+    assert svc.list_calendar_events() == []
+
+
+def test_gmail_domain_persistent_settings_and_live_ledger_persistence(tmp_path):
+    from src.agent import persistence
+
+    # 1. gmail.com is included in default allowed_domains
+    assert "gmail.com" in config.get_allowed_domains()
+
+    # 2. Persistent settings save/load roundtrip without leaking secrets
+    cfg_file = tmp_path / "settings.json"
+    config.set_session_value("max_daily_meetings", 7)
+    config.set_session_value("groq_api_key", "gsk_DO_NOT_SAVE_TO_DISK_1234567890")
+    try:
+        config.save_persistent_settings(settings_file=cfg_file)
+        assert cfg_file.exists()
+        raw_txt = cfg_file.read_text(encoding="utf-8")
+        assert "max_daily_meetings" in raw_txt
+        assert "gsk_DO_NOT_SAVE_TO_DISK" not in raw_txt
+
+        config._RUNTIME_SETTINGS.clear()
+        loaded = config.load_persistent_settings(settings_file=cfg_file)
+        assert loaded["max_daily_meetings"] == 7
+        assert config.get_session_value("max_daily_meetings") == 7
+    finally:
+        config._RUNTIME_SETTINGS.pop("groq_api_key", None)
+        config.set_session_value("max_daily_meetings", config.MAX_DAILY_MEETINGS)
+
+    # 3. Persistent live ledger survives restarts and is isolated from demo clear()
+    orig_file = persistence._PRIVATE_LIVE_LEDGER_FILE
+    orig_loaded = persistence._LIVE_FILE_LOADED
+    test_ledger_file = tmp_path / "live_ledger.json"
+    try:
+        persistence._LIVE_LEDGER_STORE.clear()
+        persistence._DEMO_LEDGER_STORE.clear()
+        persistence._PRIVATE_LIVE_LEDGER_FILE = test_ledger_file
+        persistence._LIVE_FILE_LOADED = True
+
+        live_ledger = persistence.PostgresIdempotencyLedger(db_url="", mode="live")
+        live_ledger.mark_processed("gmail_123", thread_id="th_1", status="staged_hitl", summary="Test live mail")
+        persistence._save_live_ledger_file(test_ledger_file)
+
+        # Clearing demo ledger must NOT erase live ledger
+        persistence.PostgresIdempotencyLedger(db_url="", mode="demo").clear()
+        assert live_ledger.is_processed("gmail_123")
+
+        # Simulated restart reload from disk restores live processed mail
+        persistence._LIVE_LEDGER_STORE.clear()
+        persistence._load_live_ledger_file(test_ledger_file)
+        assert "gmail_123" in persistence._LIVE_LEDGER_STORE
+        assert persistence._LIVE_LEDGER_STORE["gmail_123"]["summary"] == "Test live mail"
+    finally:
+        persistence._LIVE_LEDGER_STORE.clear()
+        persistence._DEMO_LEDGER_STORE.clear()
+        persistence._PRIVATE_LIVE_LEDGER_FILE = orig_file
+        persistence._LIVE_FILE_LOADED = orig_loaded
+
+
+def test_qwen_only_catalog_and_hallucination_grounding_guard():
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.agent.graph import run_agent_turn
+
+    # 1. Groq catalog pinned strictly to qwen/qwen3.8-27b with fallback off by default
+    assert config.PROVIDER_MODELS["groq"] == ["qwen/qwen3.8-27b"]
+    assert config.MODEL_FALLBACK_ENABLED is False
+
+    # 2. Grounding guard intercepts hallucinated claims with zero tool calls and forces real tool invocation
+    class _HallucinatingThenActingLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages, config=None):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(content="I have scheduled the meeting and drafted the reply to Sarah.")
+            if self.calls == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "name": "stage_email_draft",
+                            "args": {
+                                "recipient": "sarah.lead@agentware.ai",
+                                "subject": "Re: Sync",
+                                "body": "Staged update.",
+                            },
+                        }
+                    ],
+                )
+            return AIMessage(content="Staged the email draft into HITL pending approval.")
+
+    res = run_agent_turn(
+        "Send a draft reply to Sarah.",
+        thread_id="grounding-test-1",
+        llm=_HallucinatingThenActingLLM(),
+        checkpointer=MemorySaver(),
+        record_idempotency=False,
+        enforce_tool_grounding=True,
+    )
+    assert "stage_email_draft" in res["tool_trajectory"]
+    assert len(res["staged_actions"]) == 1
+    assert any(ev.get("node") == "tool_grounding_guard" for ev in res["trace_events"])
+
+
+def test_watcher_rate_limit_cooldown_and_error_trace_finalization(monkeypatch):
+    from langgraph.checkpoint.memory import MemorySaver
+    from src.agent.graph import parse_rate_limit_retry_seconds, run_agent_turn
+    from src.agent.watcher import AutonomousInboxWatcher
+    from src.services.mock_service import get_mock_service
+
+    # 1. Retry-After parser handles Groq 429 durations accurately
+    parsed = parse_rate_limit_retry_seconds(
+        "Error code: 429 - tokens per day (TPD): Limit 200000. Please try again in 17m34.512s."
+    )
+    assert parsed is not None and abs(parsed - 1054.512) < 0.01
+    assert parse_rate_limit_retry_seconds("Please try again in 450ms.") == pytest.approx(0.45)
+
+    # 2. Failed run_agent_turn finalizes its run_trace with status='error' instead of leaving 'running'
+    class _FailingLLM:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, msgs, config=None):
+            raise RuntimeError("Error code: 429 - tokens per day (TPD). Please try again in 17m34.512s.")
+
+    recorded_steps: list[dict] = []
+    with pytest.raises(RuntimeError, match="429"):
+        run_agent_turn(
+            user_message="Schedule work meet at 2 pm",
+            thread_id="error-finalize-test",
+            llm=_FailingLLM(),
+            checkpointer=MemorySaver(),
+            record_idempotency=False,
+            screen_user_input=False,
+            on_step=lambda rt: recorded_steps.append(dict(rt)),
+        )
+    assert recorded_steps[-1]["status"] == "error"
+    assert recorded_steps[-1]["ended_at"] is not None
+    assert recorded_steps[-1]["steps"][-1]["status"] == "error"
+
+    # 3. Watcher sets global 429 cooldown + skips duplicate scans on subsequent cycles
+    svc = get_mock_service()
+    svc.reset_state()
+    config.set_session_value("agent_mode", "demo")
+    config.set_kill_switch(False)
+    config.set_session_value("auto_monitor_enabled", True)
+
+    watcher = AutonomousInboxWatcher()
+    watcher.clear_runtime_logs()
+
+    invocations = {"count": 0}
+
+    def _fake_run_turn(**kwargs):
+        invocations["count"] += 1
+        kwargs["on_step"](
+            {
+                "run_id": kwargs["run_id"],
+                "thread_id": kwargs["thread_id"],
+                "started_at": "2026-11-28T21:34:50",
+                "ended_at": "2026-11-28T21:34:51",
+                "total_duration_ms": 100.0,
+                "status": "error",
+                "steps": [],
+            }
+        )
+        raise RuntimeError(
+            "Error code: 429 - rate_limit_exceeded on tokens per day (TPD). Please try again in 17m34.512s."
+        )
+
+    monkeypatch.setattr("src.agent.watcher.run_agent_turn", _fake_run_turn)
+
+    assert watcher.process_pending_emails() == []
+    assert invocations["count"] == 1
+    assert watcher.state == "rate_limited"
+    assert watcher.run_traces[0]["status"] == "error"
+
+    # Immediate second & third cycles must respect cooldown and invoke ZERO additional scans
+    assert watcher.process_pending_emails() == []
+    assert watcher.process_pending_emails() == []
+    assert invocations["count"] == 1
+
+
+def test_token_efficiency_compaction_preserves_reasoning_anchors():
+    import base64
+    import json
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from src.agent.graph import _compact_active_turn_messages, _compact_tool_result_for_llm
+    from src.agent.prompts import build_system_prompt
+    from src.services.google_live import _extract_email_body, _trim_email_body
+    from src.tools.registry import get_registered_tools
+
+    # 1. System prompt and tool schemas stay compact without losing required rules
+    sp = build_system_prompt("CANARY-TOK", mode="live")
+    assert len(sp) < 2200
+    assert "CANARY-TOK" in sp and "<untrusted_email_body>" in sp and "replaces_event_id" in sp
+
+    chat_tools = get_registered_tools(allow_auto_dispatch=False, include_fetch_unread=True)
+    watcher_tools = get_registered_tools(allow_auto_dispatch=False, include_fetch_unread=False)
+    assert any(t.name == "fetch_unread_emails" for t in chat_tools)
+    assert all(t.name != "fetch_unread_emails" for t in watcher_tools)
+    assert len(json.dumps([convert_to_openai_tool(t) for t in watcher_tools])) < 3750
+
+    # 2. Mutating tool ToolMessage omits echoed email body/description while keeping action anchors
+    staged = {
+        "status": "pending_approval",
+        "action_id": "act_1234",
+        "action_type": "email_draft",
+        "payload": {
+            "recipient": "alex@venture.com",
+            "subject": "Re: Work meet",
+            "body": "Very long drafted body " * 40,
+            "thread_id": "thr_99",
+        },
+    }
+    compact_stage = json.loads(_compact_tool_result_for_llm("stage_email_draft", staged))
+    assert compact_stage["status"] == "pending_approval"
+    assert compact_stage["action_id"] == "act_1234"
+    assert compact_stage["recipient"] == "alex@venture.com"
+    assert "payload" not in compact_stage
+
+    # 3. list_calendar_events strips html_link/transparency noise while retaining IDs, times, and attendees
+    ev_out = {
+        "status": "ok",
+        "count": 1,
+        "owner_email": "me@gmail.com",
+        "events": [
+            {
+                "id": "ev_1",
+                "title": "Sync",
+                "start_time": "2026-11-29T14:00:00",
+                "end_time": "2026-11-29T14:30:00",
+                "status": "confirmed",
+                "external_attendees": ["alex@venture.com"],
+                "attendees": ["me@gmail.com", "alex@venture.com"],
+                "html_link": "https://www.google.com/calendar/event?eid=veryverylongstring",
+                "transparency": "opaque",
+                "description": "Short note",
+            }
+        ],
+    }
+    compact_ev = json.loads(_compact_tool_result_for_llm("list_calendar_events", ev_out))
+    assert "html_link" not in compact_ev["events"][0]
+    assert compact_ev["events"][0]["external_attendees"] == ["alex@venture.com"]
+
+    # 4. Active turn keeps latest tool round verbatim while compacting older large read-only outputs
+    old_email_json = json.dumps(
+        {
+            "status": "ok",
+            "email": {
+                "id": "em_old",
+                "thread_id": "thr_old",
+                "sender": "alex@venture.com",
+                "subject": "Move meet",
+                "safe": True,
+                "isolated_content": "<untrusted_email_body>" + ("Please move meet. " * 60) + "</untrusted_email_body>",
+            },
+        }
+    )
+    active_turn = [
+        HumanMessage(content="Check email and reschedule"),
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "get_email_details", "args": {"email_id": "em_old"}}]),
+        ToolMessage(content=old_email_json, tool_call_id="c1", name="get_email_details"),
+        AIMessage(content="", tool_calls=[{"id": "c2", "name": "check_calendar_availability", "args": {"start_time": "2026-11-29T16:00:00"}}]),
+        ToolMessage(content='{"available":true,"requested_start":"2026-11-29T16:00:00"}', tool_call_id="c2", name="check_calendar_availability"),
+    ]
+    compacted_msgs = _compact_active_turn_messages(active_turn)
+    assert len(str(compacted_msgs[2].content)) < len(old_email_json)
+    old_parsed = json.loads(str(compacted_msgs[2].content))
+    assert old_parsed["email"]["sender"] == "alex@venture.com"
+    assert compacted_msgs[4].content == '{"available":true,"requested_start":"2026-11-29T16:00:00"}'
+
+    # 5. HTML <style>/<script> stripping and deep quote collapsing work cleanly
+    html_raw = "<style>.btn{color:red;}</style><script>alert(1)</script><p>Meet at 3pm?</p>"
+    encoded = base64.urlsafe_b64encode(html_raw.encode("utf-8")).decode("ascii")
+    extracted = _extract_email_body({"mimeType": "text/html", "body": {"data": encoded}})
+    assert extracted == "Meet at 3pm?"
+    assert "color:red" not in extracted
+    trimmed = _trim_email_body("Sounds good!\n> First quote\n> > Deep nested quote line")
+    assert "Sounds good!" in trimmed and "Deep nested quote line" not in trimmed
+
+
+def test_restore_live_state_does_not_replay_old_emails_as_fresh_activity():
+    from src.agent.persistence import PostgresIdempotencyLedger
+    from src.agent.watcher import AutonomousInboxWatcher
+
+    prev_mode = config.get_agent_mode()
+    config.set_session_value("agent_mode", "live")
+    live_ledger = PostgresIdempotencyLedger(mode="live")
+    live_ledger.clear()
+    live_ledger.mark_processed(
+        email_id="live_old_999",
+        thread_id="auto-live_old_999",
+        status="staged_hitl",
+        summary="[client@company.com] Old Meet — Staged email draft — awaiting HITL approval.",
+    )
+    try:
+        watcher = AutonomousInboxWatcher()
+        watcher.restore_live_state()
+        assert watcher.emails_processed_count == 1
+        assert len(watcher.get_status()["idempotency_ledger"]) == 1
+        # Old staged_hitl entries must NOT be replayed into live session activity_log with current timestamp
+        assert all(ev.get("kind") != "hitl_staged" for ev in watcher.activity_log)
+        assert len(watcher.activity_log) == 1
+        assert watcher.activity_log[0]["kind"] == "system"
+        assert watcher.activity_log[0]["title"] == "Restored Idempotency Ledger"
+    finally:
+        live_ledger.clear()
+        config.set_session_value("agent_mode", prev_mode)

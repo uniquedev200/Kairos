@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { api } from "./api.js";
 import Sidebar from "./components/Sidebar.jsx";
 import HomeLandingView from "./components/HomeLandingView.jsx";
+import SetupModeView from "./components/SetupModeView.jsx";
 import OverviewDashboard from "./components/OverviewDashboard.jsx";
 import ComposeAndSandboxView from "./components/ComposeAndSandboxView.jsx";
 import HitlQueueView from "./components/HitlQueueView.jsx";
@@ -45,6 +46,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState("home");
   const [stateData, setStateData] = useState(null);
   const [bannerError, setBannerError] = useState("");
+  const [oauthNotice, setOauthNotice] = useState("");
+  const [oauthError, setOauthError] = useState("");
   const [chatThreadId, setChatThreadId] = useState(() => getOrCreateThreadId());
   const [chatMessages, setChatMessages] = useState([]);
   const [liveThinkingTrace, setLiveThinkingTrace] = useState(null);
@@ -85,13 +88,67 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get("tab");
+    const setupParam = params.get("setup");
+    const oauthParam = params.get("oauth");
+    const oauthErrParam = params.get("oauth_error");
+    const emailParam = params.get("email");
+    const codeParam = params.get("code");
+    const stateParam = params.get("state");
+
+    if (codeParam) {
+      setActiveTab("setup");
+      api
+        .exchangeGoogleOAuth({
+          code: codeParam,
+          state: stateParam,
+        })
+        .then((res) => {
+          const email = res?.google_oauth?.email || "";
+          setOauthNotice(
+            `Google Workspace connected${email ? ` (${email})` : ""}. Watching new inbox mail from this point forward.`
+          );
+          setOauthError("");
+          setActiveTab("overview");
+          refresh();
+        })
+        .catch((err) => setOauthError(err.message));
+      window.history.replaceState({}, "", "/");
+    } else if (tabParam === "overview" || oauthParam === "connected") {
+      setActiveTab("overview");
+      if (oauthParam === "connected") {
+        setOauthNotice(
+          `Connected to Google Workspace${emailParam ? ` (${emailParam})` : ""}. Watching new inbox mail from sync point.`
+        );
+      }
+      window.history.replaceState({}, "", "/");
+    } else if (setupParam === "live" || oauthErrParam) {
+      setActiveTab("setup");
+      if (oauthErrParam) {
+        setOauthError(`Google OAuth error: ${oauthErrParam}`);
+      }
+      window.history.replaceState({}, "", "/");
+    }
+
     refresh();
     loadChatHistory(chatThreadId);
     const id = setInterval(refresh, 900);
     return () => clearInterval(id);
   }, [refresh, loadChatHistory, chatThreadId]);
 
+  useEffect(() => {
+    const isLive = stateData?.settings?.agent_mode === "live";
+    if (isLive && (activeTab === "compose" || activeTab === "scheduled")) {
+      setActiveTab("overview");
+    }
+  }, [stateData?.settings?.agent_mode, activeTab]);
+
   async function handleSwitchMode(mode) {
+    if (mode === "live" && !stateData?.google_oauth?.connected) {
+      setActiveTab("setup");
+      return;
+    }
     await api.switchMode(mode);
     await refresh();
   }
@@ -183,7 +240,30 @@ export default function App() {
   if (activeTab === "home") {
     return (
       <HomeLandingView
-        onEnterDashboard={(targetTab = "overview") => setActiveTab(targetTab)}
+        onEnterDashboard={(targetTab = "setup") => setActiveTab(targetTab)}
+      />
+    );
+  }
+
+  // Dedicated Pre-Dashboard Mode & OAuth Setup screen
+  if (activeTab === "setup") {
+    return (
+      <SetupModeView
+        stateData={stateData}
+        oauthNotice={oauthNotice}
+        oauthError={oauthError}
+        onBackToLanding={() => setActiveTab("home")}
+        onRefreshState={refresh}
+        onSelectDemo={async () => {
+          await api.switchMode("demo");
+          await refresh();
+          setActiveTab("overview");
+        }}
+        onEnterLive={async () => {
+          setActiveTab("overview");
+          await api.switchMode("live");
+          await refresh();
+        }}
       />
     );
   }
@@ -203,12 +283,28 @@ export default function App() {
 
       <main className="flex-1 min-h-0 overflow-y-auto px-6 py-7 lg:px-10 lg:py-8 max-w-[1400px] w-full mx-auto">
         <header className="flex items-center justify-between gap-4 mb-7">
-          <h1 className="text-[28px] sm:text-[32px] font-bold tracking-tight text-[#141519] leading-tight">
-            {PAGE_TITLES[activeTab] || "Kairos"}
-          </h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-[28px] sm:text-[32px] font-bold tracking-tight text-[#141519] leading-tight">
+              {PAGE_TITLES[activeTab] || "Kairos"}
+            </h1>
+            {stateData?.settings?.agent_mode === "live" && (
+              <span className="px-3 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-xs font-bold">
+                LIVE · {stateData?.google_oauth?.email || "Google OAuth"}
+              </span>
+            )}
+          </div>
 
           <button
-            onClick={refresh}
+            onClick={async () => {
+              if (stateData?.settings?.agent_mode === "live" && stateData?.google_oauth?.connected) {
+                try {
+                  await api.refreshLiveWorkspace();
+                } catch {
+                  // fallback to state fetch
+                }
+              }
+              await refresh();
+            }}
             title="Refresh live state"
             className="w-9 h-9 rounded-full bg-white border border-[#E5E7EB] hover:border-[#141519] flex items-center justify-center text-[#141519] cursor-pointer"
           >
@@ -219,6 +315,18 @@ export default function App() {
         {bannerError && (
           <div className="mb-5 p-3.5 rounded-2xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#991B1B]">
             {bannerError}
+          </div>
+        )}
+
+        {oauthNotice && !bannerError && (
+          <div className="mb-5 p-3.5 rounded-2xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-semibold text-[#065F46] flex items-center justify-between gap-2">
+            <span>{oauthNotice}</span>
+            <button
+              onClick={() => setOauthNotice("")}
+              className="text-[11px] underline cursor-pointer"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
@@ -244,7 +352,16 @@ export default function App() {
           />
         )}
         {activeTab === "dispatched" && <DispatchedView stateData={stateData} />}
-        {activeTab === "security" && <SecurityView stateData={stateData} />}
+        {activeTab === "security" && (
+          <SecurityView
+            stateData={stateData}
+            onClearUpcomingEvents={async (days = 4) => {
+              const res = await api.clearUpcomingEvents(days);
+              await refresh();
+              return res;
+            }}
+          />
+        )}
         {activeTab === "scheduled" && <ScheduledView stateData={stateData} />}
         {activeTab === "chat" && (
           <AgentChatView

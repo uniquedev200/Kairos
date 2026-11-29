@@ -39,9 +39,9 @@ export default function Sidebar({
   const killActive = Boolean(settings.kill_switch_active);
   const autoOn = Boolean(settings.auto_monitor_enabled);
 
-  const navItems = [
+  const allNavItems = [
     { id: "overview", label: "Dashboard", icon: LayoutGrid },
-    { id: "compose", label: "Compose Email", icon: MailPlus },
+    { id: "compose", label: "Compose Email", icon: MailPlus, demoOnly: true },
     { id: "chat", label: "Agent Chat", icon: MessageSquare },
     {
       id: "hitl",
@@ -57,6 +57,7 @@ export default function Sidebar({
       icon: CalendarDays,
       badge: scheduledEvents,
       badgeClass: "bg-[#A7F3D0] text-[#064E3B]",
+      demoOnly: true,
     },
     {
       id: "security",
@@ -70,6 +71,7 @@ export default function Sidebar({
     { id: "tests", label: "Tests & Evals", icon: TestTube2 },
     { id: "settings", label: "Settings", icon: Settings },
   ];
+  const navItems = allNavItems.filter((item) => isDemo || !item.demoOnly);
 
   return (
     <aside className="w-full lg:w-[252px] shrink-0 bg-[#F4F5F7] border-r border-[#E6E8EC] p-5 flex flex-col justify-between lg:h-screen lg:overflow-y-auto">
@@ -172,6 +174,15 @@ export default function Sidebar({
             Live
           </button>
         </div>
+
+        <button
+          onClick={() => onSelectTab("setup")}
+          className="w-full py-2 px-3 rounded-xl bg-white border border-[#E5E7EB] hover:border-[#141519] text-[11.5px] font-semibold text-[#374151] text-center cursor-pointer"
+        >
+          {stateData?.google_oauth?.connected
+            ? `Google Connected (${stateData.google_oauth.email || "OAuth"})`
+            : "Mode & Google OAuth Setup"}
+        </button>
 
         <button
           onClick={() => onToggleKillSwitch(!killActive)}

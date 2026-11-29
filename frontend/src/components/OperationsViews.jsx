@@ -46,9 +46,34 @@ export function DispatchedView({ stateData }) {
   );
 }
 
-export function SecurityView({ stateData }) {
+export function SecurityView({ stateData, onClearUpcomingEvents }) {
   const alerts = stateData?.watcher?.security_alerts || [];
   const allowedDomains = stateData?.settings?.allowed_domains || [];
+  const isLive = stateData?.settings?.agent_mode === "live";
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearResult, setClearResult] = useState("");
+  const [clearError, setClearError] = useState("");
+
+  async function handleClearUpcoming() {
+    setClearing(true);
+    setClearError("");
+    setClearResult("");
+    try {
+      const res = await onClearUpcomingEvents(4);
+      setClearResult(
+        `Cleared ${res?.cleared_count ?? 0} event(s) in the next ${res?.days ?? 4} days (${
+          isLive ? "Google Calendar" : "Demo Sandbox"
+        }).`
+      );
+      setConfirmClear(false);
+    } catch (err) {
+      setClearError(err.message || "Failed to clear upcoming calendar events.");
+    } finally {
+      setClearing(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 flex flex-col max-h-[560px] overflow-hidden">
@@ -73,6 +98,64 @@ export function SecurityView({ stateData }) {
                 <p className="text-xs text-[#7F1D1D]">{al.message}</p>
               </div>
             ))}
+          </div>
+        )}
+      </section>
+
+      {/* Temporary Calendar Reset Control */}
+      <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-[16px] font-bold text-[#141519] flex items-center gap-2">
+              <CalendarDays className="w-4 h-4 text-[#DC2626]" /> Temporary Calendar Utility (Next 4 Days)
+            </h3>
+            <p className="text-xs text-[#6B7280] mt-0.5">
+              Immediately deletes or declines all scheduled events over the next 4 days in{" "}
+              <strong>{isLive ? "Google Calendar" : "Demo Sandbox"}</strong> so you can re-test cleanly.
+            </p>
+          </div>
+
+          {!confirmClear ? (
+            <button
+              type="button"
+              onClick={() => setConfirmClear(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#FEE2E2] hover:bg-[#FECACA] text-[#991B1B] text-xs font-bold cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Clear Next 4 Days Calendar Events
+            </button>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-[#991B1B]">
+                Confirm delete next 4 days?
+              </span>
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={handleClearUpcoming}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                {clearing ? "Clearing..." : "Yes, Clear Now"}
+              </button>
+              <button
+                type="button"
+                disabled={clearing}
+                onClick={() => setConfirmClear(false)}
+                className="px-3.5 py-2 rounded-full bg-white border border-[#E5E7EB] text-xs font-semibold text-[#374151] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+
+        {clearResult && (
+          <div className="p-3 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-xs font-semibold text-[#065F46]">
+            {clearResult}
+          </div>
+        )}
+        {clearError && (
+          <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#991B1B]">
+            {clearError}
           </div>
         )}
       </section>

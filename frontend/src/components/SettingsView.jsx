@@ -1,5 +1,6 @@
-import React, { useState } from "react";
-import { Database, RotateCcw, Save, Shield, Trash2 } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Database, Plus, RefreshCw, RotateCcw, Save, Shield, Trash2 } from "lucide-react";
+import { api } from "../api.js";
 
 function ToggleRow({ label, hint, checked, onChange }) {
   return (
@@ -35,7 +36,7 @@ export default function SettingsView({
   const [killSwitch, setKillSwitch] = useState(Boolean(s.kill_switch_active));
   const [llmProvider, setLlmProvider] = useState(s.llm_provider || "groq");
   const [llmModel, setLlmModel] = useState(s.llm_model || "qwen/qwen3.8-27b");
-  const [modelFallbackEnabled, setModelFallbackEnabled] = useState(s.model_fallback_enabled ?? true);
+  const [modelFallbackEnabled, setModelFallbackEnabled] = useState(s.model_fallback_enabled ?? false);
   const [customModel, setCustomModel] = useState("");
   const [groqKey, setGroqKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
@@ -86,6 +87,72 @@ export default function SettingsView({
   const [allowedDomains, setAllowedDomains] = useState((s.allowed_domains || []).join(", "));
   const [customInst, setCustomInst] = useState(s.custom_instructions || "");
   const [slidingWindowTurns, setSlidingWindowTurns] = useState(s.sliding_window_turns ?? 2);
+  const [ragStatus, setRagStatus] = useState(stateData?.rag_status || {});
+  const [ragAvailableContacts, setRagAvailableContacts] = useState([]);
+  const [ragSelectedContacts, setRagSelectedContacts] = useState(s.rag_sync_contacts || []);
+  const [ragCustomEmail, setRagCustomEmail] = useState("");
+  const [ragSyncLimit, setRagSyncLimit] = useState(20);
+  const [ragSyncing, setRagSyncing] = useState(false);
+  const [ragMessage, setRagMessage] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getRagStatus()
+      .then((res) => {
+        if (!active) return;
+        setRagStatus(res || {});
+        setRagAvailableContacts(res?.available_contacts || []);
+        if (Array.isArray(res?.selected_addresses) && res.selected_addresses.length) {
+          setRagSelectedContacts(res.selected_addresses);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [agentMode]);
+
+  function toggleRagContact(emailAddr) {
+    const clean = emailAddr.trim().toLowerCase();
+    if (!clean) return;
+    setRagSelectedContacts((prev) =>
+      prev.includes(clean) ? prev.filter((x) => x !== clean) : [...prev, clean]
+    );
+  }
+
+  function addCustomRagContact() {
+    const clean = ragCustomEmail.trim().toLowerCase();
+    if (!clean || !clean.includes("@")) return;
+    if (!ragAvailableContacts.includes(clean)) {
+      setRagAvailableContacts((prev) => [...prev, clean].sort());
+    }
+    if (!ragSelectedContacts.includes(clean)) {
+      setRagSelectedContacts((prev) => [...prev, clean]);
+    }
+    setRagCustomEmail("");
+  }
+
+  async function handleRagSync() {
+    setRagSyncing(true);
+    setRagMessage("");
+    try {
+      const res = await api.syncRagEmails(Number(ragSyncLimit) || 20, ragSelectedContacts);
+      setRagStatus(res || {});
+      const scopeLabel = ragSelectedContacts.length
+        ? `${ragSelectedContacts.length} selected contact(s)`
+        : "all recent inbox contacts";
+      setRagMessage(
+        `Synced ${res.synced_count} clean email(s) across ${scopeLabel} into ${
+          res.backend === "upstash_vector" ? "Upstash Vector" : "ChromaDB"
+        }${res.skipped_flagged ? ` (${res.skipped_flagged} flagged skipped)` : ""}.`
+      );
+    } catch (err) {
+      setRagMessage(`RAG sync failed: ${err.message || err}`);
+    } finally {
+      setRagSyncing(false);
+    }
+  }
 
   // 6. Security, Guardrails & Trap Pack
   const [promptGuard, setPromptGuard] = useState(s.prompt_guard_enabled ?? true);
@@ -163,6 +230,7 @@ export default function SettingsView({
       allowed_domains: allowedDomains.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean),
       custom_instructions: customInst,
       sliding_window_turns: Number(slidingWindowTurns),
+      rag_sync_contacts: ragSelectedContacts,
       prompt_guard_enabled: promptGuard,
       prompt_guard_sensitivity: Number(guardSensitivity),
       structural_isolation_enabled: structuralIso,
@@ -785,6 +853,121 @@ export default function SettingsView({
               onChange={(e) => setSlidingWindowTurns(Number(e.target.value))}
               className="w-full accent-[#141519]"
             />
+          </div>
+
+          <div className="md:col-span-2 p-4 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-bold text-[#141519]">
+                  Email History RAG Memory (Upstash Vector + Chroma Fallback)
+                </div>
+                <p className="text-[11px] text-[#6B7280] mt-0.5">
+                  Index up to the last {ragSyncLimit} verified clean emails with cached{" "}
+                  <code>BAAI/bge-small-en-v1.5</code> embeddings for thread &amp; contact recall.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                <span className="px-2.5 py-1 rounded-full bg-white border border-[#E5E7EB] text-[#141519]">
+                  {ragStatus?.backend === "upstash_vector" ? "Upstash Vector" : "ChromaDB Local"}
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-white border border-[#E5E7EB] text-[#6B7280]">
+                  Vectors: {ragStatus?.vector_count ?? 0}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold text-[#6B7280]">
+                  Select Email Addresses to Sync (leave none selected to sync all recent {ragSyncLimit})
+                </label>
+                {ragSelectedContacts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setRagSelectedContacts([])}
+                    className="text-[11px] font-semibold text-[#6B7280] hover:text-[#141519] cursor-pointer"
+                  >
+                    Clear selection ({ragSelectedContacts.length})
+                  </button>
+                )}
+              </div>
+
+              {ragAvailableContacts.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {ragAvailableContacts.map((addr) => {
+                    const selected = ragSelectedContacts.includes(addr);
+                    return (
+                      <button
+                        key={addr}
+                        type="button"
+                        onClick={() => toggleRagContact(addr)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                          selected
+                            ? "bg-[#141519] text-white border-[#141519]"
+                            : "bg-white text-[#374151] border-[#E5E7EB] hover:border-[#9CA3AF]"
+                        }`}
+                      >
+                        {selected ? "✓ " : ""}
+                        {addr}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="email"
+                  value={ragCustomEmail}
+                  onChange={(e) => setRagCustomEmail(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addCustomRagContact();
+                    }
+                  }}
+                  placeholder="Add email address (e.g. client@company.com)"
+                  className="flex-1 min-w-[200px] px-3 py-2 rounded-xl bg-white border border-[#E5E7EB] text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={addCustomRagContact}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-white border border-[#E5E7EB] hover:border-[#141519] text-xs font-semibold cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add
+                </button>
+                <select
+                  value={ragSyncLimit}
+                  onChange={(e) => setRagSyncLimit(Number(e.target.value))}
+                  className="px-3 py-2 rounded-xl bg-white border border-[#E5E7EB] text-xs font-semibold"
+                >
+                  <option value={10}>Last 10 emails</option>
+                  <option value={20}>Last 20 emails</option>
+                  <option value={30}>Last 30 emails</option>
+                  <option value={50}>Last 50 emails</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={ragSyncing}
+                  onClick={handleRagSync}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#141519] hover:bg-[#272932] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${ragSyncing ? "animate-spin" : ""}`} />
+                  {ragSyncing ? "Syncing..." : `Sync Last ${ragSyncLimit} Emails`}
+                </button>
+              </div>
+
+              {ragMessage && (
+                <div className="text-[11px] font-medium text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] rounded-xl px-3 py-2">
+                  {ragMessage}
+                </div>
+              )}
+              {ragStatus?.last_sync_at && (
+                <div className="text-[11px] text-[#6B7280]">
+                  Last synced: {ragStatus.last_sync_at} ({ragStatus.last_synced_count ?? 0} indexed)
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>

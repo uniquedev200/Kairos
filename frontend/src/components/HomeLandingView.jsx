@@ -304,7 +304,7 @@ export default function HomeLandingView({ onEnterDashboard }) {
         </nav>
 
         <button
-          onClick={() => onEnterDashboard("overview")}
+          onClick={() => onEnterDashboard("setup")}
           className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full border border-[#E5E7EB] bg-white hover:bg-[#141519] hover:text-white hover:border-[#141519] text-xs font-semibold text-[#141519] transition-all cursor-pointer"
         >
           Open Dashboard <ArrowRight className="w-3.5 h-3.5" />
@@ -339,7 +339,7 @@ export default function HomeLandingView({ onEnterDashboard }) {
             </p>
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
-                onClick={() => onEnterDashboard("overview")}
+                onClick={() => onEnterDashboard("setup")}
                 className="inline-flex items-center gap-2.5 px-7 py-3.5 rounded-full bg-[#141519] hover:bg-[#272932] text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
               >
                 Go to Dashboard <ArrowRight className="w-4 h-4" />

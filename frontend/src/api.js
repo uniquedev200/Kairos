@@ -78,6 +78,21 @@ export const api = {
   },
   updateSettings: (settings) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(settings) }),
+  getGoogleOAuthStatus: () => request("/api/oauth/google/status"),
+  startGoogleOAuth: () => request("/api/oauth/google/start"),
+  exchangeGoogleOAuth: (payload) =>
+    request("/api/oauth/google/exchange", { method: "POST", body: JSON.stringify(payload) }),
+  disconnectGoogleOAuth: () =>
+    request("/api/oauth/google/disconnect", { method: "POST" }),
+  refreshLiveWorkspace: () => request("/api/live/refresh", { method: "POST" }),
+  clearUpcomingEvents: (days = 4) =>
+    request(`/api/calendar/clear-upcoming?days=${days}`, { method: "POST" }),
+  getRagStatus: () => request("/api/rag/status"),
+  syncRagEmails: (limit = 20, email_addresses = []) =>
+    request("/api/rag/sync", {
+      method: "POST",
+      body: JSON.stringify({ limit, email_addresses }),
+    }),
   launchPhoenix: () => request("/api/telemetry/phoenix/launch", { method: "POST" }),
   exportTraces: () => request("/api/telemetry/export", { method: "POST" }),
   clearTraces: () => request("/api/telemetry/clear", { method: "POST" }),

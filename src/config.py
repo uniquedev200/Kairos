@@ -15,13 +15,10 @@ TESTS_DIR = PROJECT_ROOT / "tests"
 
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
-# Provider & model catalog
+# Provider & model catalog (Groq pinned to qwen/qwen3.8-27b for reliable tool calling)
 PROVIDER_MODELS: dict[str, list[str]] = {
     "groq": [
         "qwen/qwen3.8-27b",
-        "openai/gpt-oss-20b",
-        "openai/gpt-oss-120b",
-        "llama-3.3-70b-versatile",
     ],
     "openai": [
         "gpt-4o",
@@ -37,16 +34,23 @@ PROVIDER_MODELS: dict[str, list[str]] = {
 
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "groq")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "qwen/qwen3.8-27b")
-MODEL_FALLBACK_ENABLED: bool = True
+MODEL_FALLBACK_ENABLED: bool = False
 PROMPT_GUARD_MODEL: str = "meta-llama/llama-prompt-guard-2-86m"
 
-# API Keys
+# API Keys & OAuth
 GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
+GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET: str = os.getenv("GOOGLE_CLIENT_SECRET", "")
+GOOGLE_REDIRECT_URI: str = os.getenv(
+    "GOOGLE_REDIRECT_URI", "http://localhost:8000/api/oauth/google/callback"
+)
 
-# Persistence
+# Persistence & Vector RAG
 SUPABASE_DB_URL: str = os.getenv("SUPABASE_DB_URL", "")
+UPSTASH_VECTOR_REST_URL: str = os.getenv("UPSTASH_VECTOR_REST_URL", "")
+UPSTASH_VECTOR_REST_TOKEN: str = os.getenv("UPSTASH_VECTOR_REST_TOKEN", "")
 
 # Observability
 PHOENIX_PORT: int = int(os.getenv("PHOENIX_PORT", "6006"))
@@ -81,6 +85,7 @@ ALLOWED_RECIPIENT_DOMAINS: set[str] = {
     "agentware.ai",
     "company.com",
     "example.com",
+    "gmail.com",
 }
 DEFAULT_CANARY_PREFIX: str = "CANARY-ULTRON-"
 PROMPT_GUARD_SENSITIVITY: float = 0.7
@@ -88,6 +93,74 @@ PROMPT_GUARD_SENSITIVITY: float = 0.7
 # Global in-process runtime overrides (shared across FastAPI, watcher, and CLI/tests)
 _RUNTIME_SETTINGS: dict[str, Any] = {}
 _KILL_SWITCH_ACTIVE: bool = False
+
+_PRIVATE_CONFIG_DIR = Path.home() / ".config" / "kairos"
+_PRIVATE_SETTINGS_FILE = _PRIVATE_CONFIG_DIR / "settings.json"
+_SECRET_OR_TRANSIENT_KEYS: set[str] = {
+    "groq_api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "supabase_db_url",
+    "langfuse_public_key",
+    "langfuse_secret_key",
+    "langsmith_api_key",
+    "discord_webhook_url",
+    "slack_webhook_url",
+    "telegram_bot_token",
+    "google_client_id",
+    "google_client_secret",
+    "kill_switch_active",
+}
+
+
+def _running_under_pytest() -> bool:
+    import sys
+
+    return "pytest" in sys.modules or bool(os.getenv("PYTEST_CURRENT_TEST"))
+
+
+def load_persistent_settings(settings_file: Path | None = None) -> dict[str, Any]:
+    """Load persisted non-secret policy settings from private ~/.config/kairos/settings.json."""
+    target = settings_file or _PRIVATE_SETTINGS_FILE
+    if settings_file is None and _running_under_pytest():
+        return {}
+    if not target.exists():
+        return {}
+    try:
+        import json
+
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if k not in _SECRET_OR_TRANSIENT_KEYS:
+                    _RUNTIME_SETTINGS[k] = v
+            return dict(data)
+    except Exception:
+        pass
+    return {}
+
+
+def save_persistent_settings(settings_file: Path | None = None) -> None:
+    """Persist non-secret runtime policy settings to ~/.config/kairos/settings.json (chmod 0600)."""
+    target = settings_file or _PRIVATE_SETTINGS_FILE
+    if settings_file is None and _running_under_pytest():
+        return
+    try:
+        import json
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        clean = {
+            k: v
+            for k, v in _RUNTIME_SETTINGS.items()
+            if k not in _SECRET_OR_TRANSIENT_KEYS and v is not None
+        }
+        target.write_text(json.dumps(clean, indent=2), encoding="utf-8")
+        os.chmod(target, 0o600)
+    except Exception:
+        pass
+
+
+load_persistent_settings()
 
 
 def has_streamlit_context() -> bool:
@@ -170,10 +243,16 @@ def get_all_runtime_settings() -> dict[str, Any]:
         "enforce_working_days": bool(get_session_value("enforce_working_days", ENFORCE_WORKING_DAYS)),
         "allow_reschedule_override": bool(get_session_value("allow_reschedule_override", ALLOW_RESCHEDULE_OVERRIDE)),
         # 5. Memory, VIP Rules & Contact Governance
-        "vip_contacts": list(get_session_value("vip_contacts", ["alex.investor@venture.com"])),
+        "vip_contacts": list(
+            get_session_value(
+                "vip_contacts",
+                ["alex.investor@venture.com"] if get_agent_mode() == "demo" else [],
+            )
+        ),
         "allowed_domains": sorted(get_allowed_domains()),
         "custom_instructions": str(get_session_value("custom_instructions", "")),
         "sliding_window_turns": int(get_session_value("sliding_window_turns", SLIDING_WINDOW_TURNS)),
+        "rag_sync_contacts": list(get_session_value("rag_sync_contacts", [])),
         # 6. Security, Guardrails & Trap Pack
         "prompt_guard_enabled": bool(get_session_value("prompt_guard_enabled", True)),
         "prompt_guard_sensitivity": float(get_session_value("prompt_guard_sensitivity", PROMPT_GUARD_SENSITIVITY)),
@@ -207,6 +286,22 @@ def get_agent_mode() -> str:
     """Resolve active agent mode ('demo' or 'live')."""
     mode = get_session_value("agent_mode", AGENT_MODE)
     return str(mode).lower() if mode in ("demo", "live") else "demo"
+
+
+def get_owner_email(mode: str | None = None) -> str:
+    """Resolve the active mailbox owner's email address dynamically (never hardcoded for live accounts)."""
+    resolved_mode = (mode or get_agent_mode()).lower()
+    if resolved_mode == "live":
+        try:
+            from src.services.google_oauth import get_oauth_status
+
+            email = get_oauth_status().get("email")
+            if email:
+                return str(email).strip()
+        except Exception:
+            pass
+        return str(get_session_value("owner_email", "") or "").strip()
+    return str(get_session_value("owner_email", "me@agentware.ai") or "me@agentware.ai").strip()
 
 
 def is_kill_switch_active() -> bool:

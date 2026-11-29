@@ -166,40 +166,69 @@ export default function AgentChatView({
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
 
-  const suggestions = [
-    {
-      icon: Calendar,
-      color: "text-[#2563EB]",
-      text: "Check my calendar for free slots tomorrow",
-      prompt: "List my scheduled calendar events for tomorrow and show open 30-minute windows.",
-    },
-    {
-      icon: Mail,
-      color: "text-[#DC2626]",
-      text: "Draft a polite reschedule reply for Sarah's 14:00 conflict",
-      prompt:
-        "Check Sarah Lead's 14:00 meeting request against my calendar and stage an email draft proposing open alternative slots.",
-    },
-    {
-      icon: Inbox,
-      color: "text-[#059669]",
-      text: "Summarize all pending HITL actions waiting for approval",
-      prompt: "Summarize what is currently staged in the HITL queue and explain any conflicts.",
-    },
-    {
-      icon: ShieldAlert,
-      color: "text-[#D97706]",
-      text: "Inspect any blocked prompt injections or security alerts",
-      prompt: "Report any suspicious prompt injection attempts detected in recent unread emails.",
-    },
-    {
-      icon: Sparkles,
-      color: "text-[#7C3AED]",
-      text: "Stage cancellation for tomorrow's tentative partner hold",
-      prompt:
-        "Stage a cancellation in the HITL queue for tomorrow's tentative partner hold (evt_003) due to schedule shift.",
-    },
-  ];
+  const isLive = stateData?.settings?.agent_mode === "live";
+
+  const suggestions = isLive
+    ? [
+        {
+          icon: Calendar,
+          color: "text-[#2563EB]",
+          text: "Check my calendar for free slots tomorrow",
+          prompt: "List my scheduled calendar events for tomorrow and show open 30-minute windows.",
+        },
+        {
+          icon: Mail,
+          color: "text-[#DC2626]",
+          text: "Review unread Gmail messages and check scheduling availability",
+          prompt: "Fetch my recent unread Gmail emails, check calendar availability for any meeting requests, and stage HITL approvals.",
+        },
+        {
+          icon: Inbox,
+          color: "text-[#059669]",
+          text: "Summarize all pending HITL actions waiting for approval",
+          prompt: "Summarize what is currently staged in the HITL queue and explain any conflicts.",
+        },
+        {
+          icon: Sparkles,
+          color: "text-[#7C3AED]",
+          text: "Search past email history & commitments",
+          prompt: "Search my indexed email history for any pending meeting commitments or reschedules.",
+        },
+      ]
+    : [
+        {
+          icon: Calendar,
+          color: "text-[#2563EB]",
+          text: "Check my calendar for free slots tomorrow",
+          prompt: "List my scheduled calendar events for tomorrow and show open 30-minute windows.",
+        },
+        {
+          icon: Mail,
+          color: "text-[#DC2626]",
+          text: "Draft a polite reschedule reply for Sarah's 14:00 conflict",
+          prompt:
+            "Check Sarah Lead's 14:00 meeting request against my calendar and stage an email draft proposing open alternative slots.",
+        },
+        {
+          icon: Inbox,
+          color: "text-[#059669]",
+          text: "Summarize all pending HITL actions waiting for approval",
+          prompt: "Summarize what is currently staged in the HITL queue and explain any conflicts.",
+        },
+        {
+          icon: ShieldAlert,
+          color: "text-[#D97706]",
+          text: "Inspect any blocked prompt injections or security alerts",
+          prompt: "Report any suspicious prompt injection attempts detected in recent unread emails.",
+        },
+        {
+          icon: Sparkles,
+          color: "text-[#7C3AED]",
+          text: "Stage cancellation for tomorrow's tentative partner hold",
+          prompt:
+            "Stage a cancellation in the HITL queue for tomorrow's tentative partner hold (evt_003) due to schedule shift.",
+        },
+      ];
 
   async function sendText(text) {
     const trimmed = text.trim();

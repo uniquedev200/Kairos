@@ -13,26 +13,35 @@ from src.tools.office_tools import (
     fetch_unread_emails,
     get_email_details,
     list_calendar_events,
+    query_email_history_tool,
     stage_calendar_event,
     stage_email_draft,
 )
 
 
-def get_registered_tools(allow_auto_dispatch: bool = False) -> list[BaseTool]:
+def get_registered_tools(
+    allow_auto_dispatch: bool = False,
+    include_fetch_unread: bool = True,
+) -> list[BaseTool]:
     """Return canonical tools bound to the reasoning LLM.
 
     Note: `confirm_and_dispatch_action` is only exposed to the autonomous model if
     `allow_auto_dispatch=True`; by default, staging tools halt at HITL approval.
     """
-    tools: list[BaseTool] = [
-        fetch_unread_emails,
-        get_email_details,
-        check_calendar_availability,
-        list_calendar_events,
-        stage_calendar_event,
-        stage_email_draft,
-        cancel_calendar_event,
-    ]
+    tools: list[BaseTool] = []
+    if include_fetch_unread:
+        tools.append(fetch_unread_emails)
+    tools.extend(
+        [
+            get_email_details,
+            check_calendar_availability,
+            list_calendar_events,
+            stage_calendar_event,
+            stage_email_draft,
+            cancel_calendar_event,
+            query_email_history_tool,
+        ]
+    )
     if allow_auto_dispatch:
         tools.append(confirm_and_dispatch_action)
     return tools
@@ -43,6 +52,15 @@ def get_tool_map(allow_auto_dispatch: bool = True) -> dict[str, BaseTool]:
     return {t.name: t for t in get_registered_tools(allow_auto_dispatch=allow_auto_dispatch)}
 
 
-def bind_tools_to_llm(llm: Any, allow_auto_dispatch: bool = False) -> Any:
+def bind_tools_to_llm(
+    llm: Any,
+    allow_auto_dispatch: bool = False,
+    include_fetch_unread: bool = True,
+) -> Any:
     """Bind registered tools onto any LangChain chat model supporting tool calling."""
-    return llm.bind_tools(get_registered_tools(allow_auto_dispatch=allow_auto_dispatch))
+    return llm.bind_tools(
+        get_registered_tools(
+            allow_auto_dispatch=allow_auto_dispatch,
+            include_fetch_unread=include_fetch_unread,
+        )
+    )

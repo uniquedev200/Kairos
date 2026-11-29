@@ -5,8 +5,11 @@ __pycache__/
 .pytest_cache/
 .deepeval/
 .streamlit/secrets.toml
+client_secret*.json
 traces/*.json
 !traces/.gitkeep
 tests/trap_pack_scan_report.html
 *.sqlite
 *.db
+models_cache/
+data/chroma_db/

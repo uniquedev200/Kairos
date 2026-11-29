@@ -20,3 +20,29 @@
   background: #D1D5DB;
   border-radius: 9999px;
 }
+
+@keyframes kairosFloat {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes kairosOrbit {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.kairos-float {
+  animation: kairosFloat 3.4s ease-in-out infinite;
+}
+
+.kairos-orbit {
+  animation: kairosOrbit 8s linear infinite;
+}

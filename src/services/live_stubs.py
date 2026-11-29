@@ -152,7 +152,7 @@ class MicrosoftCalendarServiceStub(BaseCalendarService):
 
 
 class LiveServiceBundle(BaseEmailService, BaseCalendarService):
-    """Combined Live Mode adapter delegating to Gmail/Google Calendar or Outlook/MS stubs."""
+    """Combined Live Mode adapter delegating to live Google OAuth services or configured stubs."""
 
     def __init__(self, provider: str = "google") -> None:
         self.provider = provider.lower()
@@ -160,8 +160,17 @@ class LiveServiceBundle(BaseEmailService, BaseCalendarService):
             self._email: BaseEmailService = OutlookEmailServiceStub()
             self._calendar: BaseCalendarService = MicrosoftCalendarServiceStub()
         else:
-            self._email = GmailServiceStub()
-            self._calendar = GoogleCalendarServiceStub()
+            from src.services.google_oauth import is_google_oauth_connected
+
+            if is_google_oauth_connected():
+                from src.services.google_live import get_google_live_service
+
+                live_svc = get_google_live_service()
+                self._email = live_svc
+                self._calendar = live_svc
+            else:
+                self._email = GmailServiceStub()
+                self._calendar = GoogleCalendarServiceStub()
 
     def fetch_unread_emails(self) -> list[dict[str, Any]]:
         return self._email.fetch_unread_emails()
