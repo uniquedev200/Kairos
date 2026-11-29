@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Bell,
   Check,
   Clock,
   HelpCircle,
@@ -8,6 +9,7 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
+import { api } from "../api.js";
 import FormattedMessage from "./FormattedMessage.jsx";
 
 export default function OverviewDashboard({
@@ -23,6 +25,7 @@ export default function OverviewDashboard({
   const hitlQueue = sandbox.hitl_queue || [];
   const pendingHitl = hitlQueue.filter((a) => a.status === "pending_approval");
   const activityLog = watcher.activity_log || [];
+  const agentNotifications = watcher.agent_notifications || [];
   const processedCount = watcher.emails_processed_count || 0;
   const unreadCount = emails.filter((e) => e.is_unread).length;
 
@@ -151,15 +154,28 @@ export default function OverviewDashboard({
                   : "No pending approvals right now. Use Compose Email to test a new incoming message."}
               </div>
             ) : (
-              pendingHitl.map((item) => (
+              pendingHitl.map((item) => {
+                const isUrgent = item.priority === "urgent";
+                return (
                 <div
                   key={item.action_id}
-                  className="p-4 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2]"
+                  className={`p-4 rounded-2xl border ${
+                    isUrgent
+                      ? "bg-[#FEF2F2]/70 border-[#FCA5A5]"
+                      : "bg-[#F8F9FB] border-[#ECEEF2]"
+                  }`}
                 >
-                  <div className="flex items-center justify-between mb-1.5">
-                    <span className="text-xs font-bold uppercase tracking-wide text-[#141519]">
-                      {item.action_type.replace("_", " ")}
-                    </span>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <div className="flex items-center gap-1.5">
+                      {isUrgent && (
+                        <span className="px-2 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-extrabold tracking-wide">
+                          🚨 URGENT
+                        </span>
+                      )}
+                      <span className="text-xs font-bold uppercase tracking-wide text-[#141519]">
+                        {item.action_type.replace("_", " ")}
+                      </span>
+                    </div>
                     <span className="px-2.5 py-0.5 rounded-full bg-[#FFEDD5] text-[#C2410C] text-[11px] font-bold">
                       pending_approval
                     </span>
@@ -179,7 +195,7 @@ export default function OverviewDashboard({
                       }
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[#141519] text-white text-xs font-semibold hover:bg-[#272932] cursor-pointer"
                     >
-                      <Check className="w-3.5 h-3.5" /> Approve & Dispatch
+                      <Check className="w-3.5 h-3.5" /> Approve &amp; Dispatch
                     </button>
                     <button
                       onClick={() =>
@@ -191,11 +207,77 @@ export default function OverviewDashboard({
                     </button>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </section>
       </div>
+
+      {/* Agent Notifications (Doc/Media Briefings, Remembered Info & Urgent Alerts) */}
+      <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 shadow-[0_2px_10px_rgba(15,23,42,0.03)] space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bell className="w-4 h-4 text-[#141519]" />
+            <h3 className="text-[17px] font-bold text-[#141519]">
+              Agent Notifications &amp; Doc/Media Briefings ({agentNotifications.length})
+            </h3>
+          </div>
+          {agentNotifications.length > 0 && (
+            <button
+              type="button"
+              onClick={() => api.clearAgentNotifications()}
+              className="text-xs font-semibold text-[#6B7280] hover:text-[#141519] cursor-pointer"
+            >
+              Clear Notifications
+            </button>
+          )}
+        </div>
+
+        {agentNotifications.length === 0 ? (
+          <p className="text-xs text-[#6B7280]">
+            No document or media briefings yet. Emails with PDF/Word/Image/Audio notes asking Kairos to remember or explain information appear here (and on Telegram).
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[260px] overflow-y-auto pr-1">
+            {agentNotifications.map((n) => (
+              <div
+                key={n.id}
+                className={`p-4 rounded-2xl border space-y-1.5 ${
+                  n.priority === "urgent"
+                    ? "bg-[#FEF2F2]/70 border-[#FCA5A5]"
+                    : "bg-[#F8F9FB] border-[#ECEEF2]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {n.priority === "urgent" && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] font-extrabold">
+                        🚨 URGENT
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-[#E5E7EB] text-[10px] font-bold uppercase text-[#4B5563]">
+                      {(n.category || "briefing").replace("_", " ")}
+                    </span>
+                    {n.remembered_in_rag && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#065F46] text-[10px] font-bold">
+                        Saved in RAG Memory
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-mono text-[#9CA3AF]">
+                    {n.timestamp?.slice(11, 19)}
+                  </span>
+                </div>
+                <div className="text-sm font-bold text-[#141519]">{n.title}</div>
+                <div className="text-xs text-[#374151]">
+                  <FormattedMessage text={n.summary} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
     </div>
   );
 }

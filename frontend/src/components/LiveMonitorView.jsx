@@ -9,6 +9,7 @@ import {
   Clock,
   Cpu,
   Database,
+  FileText,
   GitBranch,
   Play,
   Search,
@@ -21,6 +22,7 @@ import FormattedMessage from "./FormattedMessage.jsx";
 
 const NODE_STYLE = {
   graph: { label: "graph", badge: "bg-[#F3F4F6] text-[#1F2937]", Icon: Play },
+  media: { label: "media", badge: "bg-[#ECFEFF] text-[#0E7490]", Icon: FileText },
   guard: { label: "guard", badge: "bg-[#FEF3C7] text-[#92400E]", Icon: ShieldCheck },
   rag: { label: "rag", badge: "bg-[#F3E8FF] text-[#6B21A8]", Icon: Search },
   llm: { label: "model", badge: "bg-[#EEF2FF] text-[#3730A3]", Icon: Bot },
@@ -56,6 +58,10 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
   const ragHitsTotal = activeSteps
     .filter((s) => s.span_type === "rag")
     .reduce((acc, s) => acc + (s.output?.hits_count || 0), 0);
+  const mediaStepsCount = activeSteps.filter((s) => s.span_type === "media").length;
+  const mediaFilesTotal = activeSteps
+    .filter((s) => s.span_type === "media")
+    .reduce((acc, s) => acc + (s.output?.count || 0), 0);
 
   const filteredLogs = useMemo(() => {
     if (logFilter === "all") return activityLog;
@@ -206,7 +212,7 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                         const indent =
                           sType === "graph"
                             ? "pl-2"
-                            : sType === "guard" || sType === "rag" || sType === "llm"
+                            : sType === "media" || sType === "guard" || sType === "rag" || sType === "llm"
                             ? "pl-5"
                             : "pl-8";
                         return (
@@ -256,6 +262,17 @@ export default function LiveMonitorView({ stateData, onTriggerWatcher }) {
                       className="px-4 py-1.5 rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] text-[#065F46] text-xs font-mono font-bold cursor-pointer"
                     >
                       __start__
+                    </button>
+                    <ArrowDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
+                    <button
+                      onClick={() => selectByType("media")}
+                      className={`px-4 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+                        mediaStepsCount > 0
+                          ? "bg-[#ECFEFF] border-[#A5F3FC] text-[#0E7490]"
+                          : "bg-[#F8F9FB] border-[#ECEEF2] text-[#9CA3AF]"
+                      }`}
+                    >
+                      media_reader ({mediaStepsCount > 0 ? `${mediaFilesTotal} file${mediaFilesTotal === 1 ? "" : "s"}` : "0 files · 0ms"})
                     </button>
                     <ArrowDown className="w-3.5 h-3.5 text-[#9CA3AF]" />
                     <button

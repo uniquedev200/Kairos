@@ -32,6 +32,8 @@ class GmailServiceStub(BaseEmailService):
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
@@ -59,6 +61,8 @@ class OutlookEmailServiceStub(BaseEmailService):
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
@@ -94,10 +98,18 @@ class GoogleCalendarServiceStub(BaseCalendarService):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
     def confirm_and_dispatch_action(
@@ -136,10 +148,18 @@ class MicrosoftCalendarServiceStub(BaseCalendarService):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
         raise LiveConfigurationError(self.GUIDANCE)
 
     def confirm_and_dispatch_action(
@@ -178,14 +198,30 @@ class LiveServiceBundle(BaseEmailService, BaseCalendarService):
     def get_email_details(self, email_id: str) -> Optional[dict[str, Any]]:
         return self._email.get_email_details(email_id)
 
+    def hydrate_email_attachments(
+        self,
+        email: dict[str, Any],
+        use_remote: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        return self._email.hydrate_email_attachments(email, use_remote=use_remote)
+
     def stage_email_draft(
         self,
         recipient: str,
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
-        return self._email.stage_email_draft(recipient, subject, body, thread_id)
+        return self._email.stage_email_draft(
+            recipient,
+            subject,
+            body,
+            thread_id,
+            priority=priority,
+            urgency_reason=urgency_reason,
+        )
 
     def send_staged_email(self, action_id: str) -> dict[str, Any]:
         return self._email.send_staged_email(action_id)
@@ -212,13 +248,33 @@ class LiveServiceBundle(BaseEmailService, BaseCalendarService):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         return self._calendar.stage_calendar_event(
-            title, start_time, end_time, attendees, description, replaces_event_id
+            title,
+            start_time,
+            end_time,
+            attendees,
+            description,
+            replaces_event_id,
+            priority=priority,
+            urgency_reason=urgency_reason,
         )
 
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
-        return self._calendar.cancel_calendar_event(event_id, reason)
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
+        return self._calendar.cancel_calendar_event(
+            event_id,
+            reason,
+            priority=priority,
+            urgency_reason=urgency_reason,
+        )
 
     def confirm_and_dispatch_action(
         self,

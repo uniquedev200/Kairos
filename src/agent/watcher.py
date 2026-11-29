@@ -43,6 +43,7 @@ class AutonomousInboxWatcher:
         self.trace_events: list[dict[str, Any]] = []
         self.run_traces: list[dict[str, Any]] = []
         self.security_alerts: list[dict[str, Any]] = []
+        self.agent_notifications: list[dict[str, Any]] = []
         self.chat_turn_meta: dict[str, list[dict[str, Any]]] = {}
 
     def _get_ledger(self) -> PostgresIdempotencyLedger:
@@ -148,6 +149,7 @@ class AutonomousInboxWatcher:
             self.trace_events.clear()
             self.run_traces.clear()
             self.security_alerts.clear()
+            self.agent_notifications.clear()
             self.chat_turn_meta.clear()
             self.emails_processed_count = 0
             self.last_error = None
@@ -161,6 +163,43 @@ class AutonomousInboxWatcher:
             lst.append(meta)
             max_keep = int(config.get_session_value("sliding_window_turns", config.SLIDING_WINDOW_TURNS))
             self.chat_turn_meta[thread_id] = lst[-max(1, max_keep):]
+
+    def record_agent_notification(
+        self,
+        title: str,
+        summary: str,
+        category: str = "doc_briefing",
+        priority: str = "normal",
+        urgency_reason: str = "",
+        source_email_id: Optional[str] = None,
+        remembered_in_rag: bool = False,
+    ) -> dict[str, Any]:
+        """Store a briefing/doc/memory notification surfaced in UI & Telegram."""
+        rec = {
+            "id": f"notif_{uuid.uuid4().hex[:8]}",
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "title": title,
+            "summary": summary,
+            "category": category,
+            "priority": "urgent" if str(priority or "normal").lower() == "urgent" else "normal",
+            **({"urgency_reason": urgency_reason} if urgency_reason else {}),
+            "source_email_id": source_email_id,
+            "remembered_in_rag": remembered_in_rag,
+        }
+        with self._lock:
+            self.agent_notifications.insert(0, rec)
+            self.agent_notifications.sort(
+                key=lambda n: 0 if str(n.get("priority", "normal")).lower() == "urgent" else 1
+            )
+            self.agent_notifications = self.agent_notifications[:50]
+        self._append_activity(
+            "urgent_notification" if rec["priority"] == "urgent" else "notification",
+            f"{'🚨 URGENT Briefing' if rec['priority'] == 'urgent' else '📌 Agent Notification'}: {title}",
+            summary[:220],
+            email_id=source_email_id,
+            meta={"priority": rec["priority"], "remembered_in_rag": remembered_in_rag},
+        )
+        return rec
 
     def get_chat_meta(self, thread_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -279,9 +318,30 @@ class AutonomousInboxWatcher:
                 self.state = "processing"
                 self.current_email_id = email_id
 
-            # Pre-screen incoming email with Prompt Guard 2 before invoking reasoning loop
+            # Lazy zero-latency attachment hydration: runs ONLY if email actually contains attachments
+            if email.get("attachments") and hasattr(svc, "hydrate_email_attachments"):
+                t_media0 = time.perf_counter()
+                try:
+                    email = svc.hydrate_email_attachments(
+                        email, use_remote=bool(config.get_api_key("groq"))
+                    )
+                except Exception as exc:
+                    self._append_activity(
+                        "error",
+                        f"Attachment Hydration Failed ({email_id})",
+                        str(exc)[:220],
+                        email_id=email_id,
+                    )
+                if isinstance(email, dict):
+                    email["_hydration_latency_ms"] = round((time.perf_counter() - t_media0) * 1000, 1)
+
+            att_text = "\n".join(
+                str(a.get("extracted_text") or "") for a in (email.get("attachments") or [])
+            )
+
+            # Pre-screen incoming email + extracted attachment text with Prompt Guard 2
             guard = screen_prompt_injection(
-                f"{email.get('subject', '')}\n{email.get('body', '')}",
+                f"{email.get('subject', '')}\n{email.get('body', '')}\n{att_text}",
                 use_remote=bool(config.get_api_key("groq")),
             )
             if not guard.is_safe:
@@ -310,13 +370,52 @@ class AutonomousInboxWatcher:
                     email_id=email_id,
                     meta={"risk_score": guard.risk_score, "detector": guard.detector},
                 )
+                from src.agent.graph import build_media_trace_step
+
+                blocked_steps: list[dict[str, Any]] = []
+                media_step = build_media_trace_step(email)
+                if media_step is not None:
+                    blocked_steps.append(media_step)
+                blocked_steps.extend(
+                    [
+                        {
+                            "span_type": "guard",
+                            "node": "watcher.preflight_screen",
+                            "status": "blocked",
+                            "detail": f"Flagged {email_id} from {email.get('sender')} (risk={guard.risk_score:.2f}).",
+                            "input": {
+                                "email_id": email_id,
+                                "sender": email.get("sender"),
+                                "subject": email.get("subject"),
+                                "body_preview": str(email.get("body", ""))[:260],
+                            },
+                            "output": {
+                                "is_safe": False,
+                                "risk_score": guard.risk_score,
+                                "detector": guard.detector,
+                                "reason": guard.reason,
+                            },
+                            "latency_ms": 180.0,
+                            "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        },
+                        {
+                            "span_type": "router",
+                            "node": "route_after_preflight",
+                            "status": "END",
+                            "detail": "Injection blocked before LLM invocation -> should_continue=False -> END",
+                            "output": {"should_continue": False, "next_node": "END"},
+                            "latency_ms": 0.0,
+                            "timestamp": datetime.now().isoformat(timespec="seconds"),
+                        },
+                    ]
+                )
                 self.record_run_trace(
                     {
                         "run_id": f"run_guard_{int(time.time() * 1000)}_{email_id}",
                         "thread_id": f"auto-{email_id}",
                         "started_at": datetime.now().isoformat(timespec="seconds"),
                         "ended_at": datetime.now().isoformat(timespec="seconds"),
-                        "total_duration_ms": 180.0,
+                        "total_duration_ms": 180.0 + float((media_step or {}).get("latency_ms", 0.0)),
                         "status": "blocked",
                         "mode": mode,
                         "provider": "groq",
@@ -327,37 +426,7 @@ class AutonomousInboxWatcher:
                         "staged_count": 0,
                         "security_alerts": [alert],
                         "final_reply": f"Blocked by Prompt Guard: {guard.reason}",
-                        "steps": [
-                            {
-                                "span_type": "guard",
-                                "node": "watcher.preflight_screen",
-                                "status": "blocked",
-                                "detail": f"Flagged {email_id} from {email.get('sender')} (risk={guard.risk_score:.2f}).",
-                                "input": {
-                                    "email_id": email_id,
-                                    "sender": email.get("sender"),
-                                    "subject": email.get("subject"),
-                                    "body_preview": str(email.get("body", ""))[:260],
-                                },
-                                "output": {
-                                    "is_safe": False,
-                                    "risk_score": guard.risk_score,
-                                    "detector": guard.detector,
-                                    "reason": guard.reason,
-                                },
-                                "latency_ms": 180.0,
-                                "timestamp": datetime.now().isoformat(timespec="seconds"),
-                            },
-                            {
-                                "span_type": "router",
-                                "node": "route_after_preflight",
-                                "status": "END",
-                                "detail": "Injection blocked before LLM invocation -> should_continue=False -> END",
-                                "output": {"should_continue": False, "next_node": "END"},
-                                "latency_ms": 0.0,
-                                "timestamp": datetime.now().isoformat(timespec="seconds"),
-                            },
-                        ],
+                        "steps": blocked_steps,
                     },
                     title=f"Blocked Trap: {email_id} ({email.get('sender')})",
                     trigger=f"auto_watcher:{email_id}",
@@ -368,10 +437,24 @@ class AutonomousInboxWatcher:
             from src.security.guard import wrap_untrusted_email
 
             isolated_mail = wrap_untrusted_email(email)
+            urgency_banner = (
+                f"[URGENT EMAIL — {email.get('urgency_reason') or 'flag priority=\"urgent\"'}]\n"
+                if email.get("is_urgent")
+                else ""
+            )
+            att_hint = (
+                "Email includes attached doc/media (extracted in `<untrusted_attachment>` tags; call `read_email_attachments(email_id)` if you need to re-read any attachment). "
+                "If it asks to explain or remember info, call `send_agent_notification(..., remember_in_rag=True)`. "
+                "If it asks to summarize & send to someone, read the attachment and call `stage_email_draft`. "
+                if email.get("attachments")
+                else ""
+            )
             prompt = (
+                f"{urgency_banner}"
                 f"Pre-loaded incoming email (already fetched & pre-screened safe; do NOT call `get_email_details`):\n"
                 f"email_id={email_id} | thread_id={email.get('thread_id')} | from={email.get('sender')} | received_at={email.get('received_at')}\n"
-                f"If no meeting or reply action is needed, reply briefly with no tools. "
+                f"{att_hint}"
+                f"If no action/notification/reply/meeting is needed, reply briefly with no tools. "
                 f"If it requests/reschedules a meeting, call `check_calendar_availability` (or `list_calendar_events` if finding an existing event to move), then stage HITL actions.\n\n"
                 f"{isolated_mail}"
             )
@@ -447,7 +530,13 @@ class AutonomousInboxWatcher:
 
             staged_items = res.get("staged_actions", [])
             staged_count = len(staged_items)
-            status_label = "staged_hitl" if staged_count > 0 else "triaged"
+            tools_used = res.get("tool_trajectory", [])
+            if staged_count > 0:
+                status_label = "staged_hitl"
+            elif "send_agent_notification" in tools_used:
+                status_label = "notified"
+            else:
+                status_label = "triaged"
 
             # Build clean structured human-readable summary (never raw markdown tables or <br> tags)
             parts: list[str] = []
@@ -466,7 +555,6 @@ class AutonomousInboxWatcher:
                         f"Staged cancellation for '{p.get('event_title', p.get('event_id', ''))}'"
                     )
             if not parts:
-                tools_used = res.get("tool_trajectory", [])
                 clean_summary = (
                     f"Processed by Kairos using {', '.join(tools_used)}."
                     if tools_used
@@ -488,7 +576,12 @@ class AutonomousInboxWatcher:
                 try:
                     from src.agent.rag import ingest_verified_email
 
-                    ingest_verified_email(email)
+                    rag_doc_email = (
+                        {**email, "body": f"{email.get('body', '')}\n\n{att_text}".strip()}
+                        if att_text
+                        else email
+                    )
+                    ingest_verified_email(rag_doc_email)
                 except Exception:
                     pass
             if mode == "demo":
@@ -561,6 +654,7 @@ class AutonomousInboxWatcher:
                 "trace_events": list(self.trace_events),
                 "run_traces": list(self.run_traces),
                 "security_alerts": list(self.security_alerts),
+                "agent_notifications": list(self.agent_notifications),
                 "idempotency_ledger": self._get_ledger().list_processed(),
             }
 

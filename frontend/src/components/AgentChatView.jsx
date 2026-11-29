@@ -22,6 +22,9 @@ import FormattedMessage from "./FormattedMessage.jsx";
 function humanizeThinkingStep(step) {
   if (!step) return "Thinking...";
   const sType = step.span_type || (step.tool ? "tool" : "graph");
+  if (sType === "media") {
+    return step.detail || "Reading attached document / media...";
+  }
   if (sType === "guard") {
     return step.status === "skipped_user_chat"
       ? "Loading conversation memory & armed guardrails..."
@@ -40,6 +43,12 @@ function humanizeThinkingStep(step) {
     }
     if (step.tool === "get_email_details") {
       return `Reading message ${args.email_id || ""}...`;
+    }
+    if (step.tool === "read_email_attachments") {
+      return `Reading attachment(s) on ${args.email_id || "email"}...`;
+    }
+    if (step.tool === "send_agent_notification") {
+      return `Sending notification "${args.title || "Briefing"}"...`;
     }
     if (step.tool === "stage_calendar_event") {
       return `Staging "${args.title || "meeting"}" for HITL approval...`;

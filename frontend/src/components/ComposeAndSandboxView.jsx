@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { CalendarDays, Inbox, MailPlus, RotateCcw, Send, Sparkles } from "lucide-react";
+import { CalendarDays, Inbox, MailPlus, Paperclip, RotateCcw, Send, Sparkles, X } from "lucide-react";
 
 function getTomorrowStr() {
   const d = new Date();
@@ -18,7 +18,32 @@ export default function ComposeAndSandboxView({ stateData, onInjectEmail, onRese
     `Hi! Can we book a 30-minute meeting tomorrow (${tomorrow}) from 12:00 to 12:30 to review the launch plan?`
   );
   const [submitting, setSubmitting] = useState(false);
+  const [attachments, setAttachments] = useState([]);
   const [mailboxTab, setMailboxTab] = useState("inbox");
+
+  async function handleFileSelect(e) {
+    const files = Array.from(e.target.files || []);
+    const loaded = await Promise.all(
+      files.slice(0, 3).map(
+        (file) =>
+          new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const result = String(reader.result || "");
+              const b64 = result.includes(",") ? result.split(",")[1] : "";
+              resolve({
+                filename: file.name,
+                mime_type: file.type || "application/octet-stream",
+                data_base64: b64,
+              });
+            };
+            reader.readAsDataURL(file);
+          })
+      )
+    );
+    setAttachments((prev) => [...prev, ...loaded].slice(0, 3));
+    e.target.value = "";
+  }
 
   const sandbox = stateData?.sandbox || {};
   const emails = sandbox.emails || [];
@@ -63,7 +88,9 @@ export default function ComposeAndSandboxView({ stateData, onInjectEmail, onRese
         subject: subject.trim(),
         body: body.trim(),
         auto_process: true,
+        ...(attachments.length ? { attachments } : {}),
       });
+      setAttachments([]);
     } finally {
       setSubmitting(false);
     }
@@ -141,6 +168,44 @@ export default function ComposeAndSandboxView({ stateData, onInjectEmail, onRese
               onChange={(e) => setBody(e.target.value)}
               className="w-full px-4 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] focus:border-[#141519] outline-none text-sm"
             />
+          </div>
+          <div className="md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs font-semibold text-[#6B7280]">
+                Optional Doc / Media Attachments (PDF, DOCX, TXT, Image, Audio)
+              </label>
+              <label className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F4F5F7] hover:bg-[#E5E7EB] text-xs font-semibold text-[#141519] cursor-pointer">
+                <Paperclip className="w-3.5 h-3.5" /> Attach Doc / Media
+                <input
+                  type="file"
+                  multiple
+                  accept=".pdf,.docx,.txt,.md,.csv,.json,.png,.jpg,.jpeg,.webp,.mp3,.wav,.m4a,.ogg"
+                  onChange={handleFileSelect}
+                  className="hidden"
+                />
+              </label>
+            </div>
+            {attachments.length > 0 && (
+              <div className="flex flex-wrap gap-2 mb-2">
+                {attachments.map((att, idx) => (
+                  <span
+                    key={`${att.filename}-${idx}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-xs font-semibold"
+                  >
+                    {att.filename}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="cursor-pointer hover:text-[#141519]"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
           <div className="md:col-span-2 flex justify-end">
             <button

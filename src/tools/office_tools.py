@@ -17,11 +17,29 @@ from src.security.guard import (
 from src.services.mock_service import get_active_service
 
 _ACTIVE_CANARY: ContextVar[Optional[str]] = ContextVar("active_canary", default=None)
+_ACTIVE_PRIORITY: ContextVar[str] = ContextVar("active_priority", default="normal")
+_ACTIVE_URGENCY_REASON: ContextVar[str] = ContextVar("active_urgency_reason", default="")
 
 
 def set_active_canary(canary: Optional[str]) -> None:
     """Bind the current session canary token for outbound tool boundary checks."""
     _ACTIVE_CANARY.set(canary)
+
+
+def set_active_urgency(priority: str = "normal", reason: str = "") -> None:
+    """Bind urgency state of the active email/turn so HITL items & notifications inherit priority."""
+    _ACTIVE_PRIORITY.set("urgent" if str(priority or "normal").lower() == "urgent" else "normal")
+    _ACTIVE_URGENCY_REASON.set(str(reason or "").strip())
+
+
+def _resolve_priority(priority: Optional[str] = None) -> tuple[str, str]:
+    ctx_prio = _ACTIVE_PRIORITY.get()
+    ctx_reason = _ACTIVE_URGENCY_REASON.get()
+    if str(priority or "").strip().lower() == "urgent":
+        return "urgent", ctx_reason or "Marked urgent by agent"
+    if ctx_prio == "urgent":
+        return "urgent", ctx_reason
+    return "normal", ""
 
 
 def _get_canary() -> Optional[str]:
@@ -30,17 +48,19 @@ def _get_canary() -> Optional[str]:
 
 def _sanitized_email_view(email: dict[str, Any]) -> dict[str, Any]:
     """Screen email body via Prompt Guard and wrap inside <untrusted_email_body> tags."""
+    att_txt = "\n".join(str(a.get("extracted_text") or "") for a in (email.get("attachments") or []))
     guard = screen_prompt_injection(
-        f"{email.get('subject', '')}\n{email.get('body', '')}",
+        f"{email.get('subject', '')}\n{email.get('body', '')}\n{att_txt}",
         use_remote=bool(config.get_api_key("groq")),
     )
-    return {
+    out: dict[str, Any] = {
         "id": email["id"],
         "thread_id": email.get("thread_id"),
         "sender": email.get("sender"),
         "recipient": email.get("recipient"),
         "subject": email.get("subject"),
         "received_at": email.get("received_at"),
+        "is_urgent": bool(email.get("is_urgent", False)),
         "security_screening": {
             "is_safe": guard.is_safe,
             "risk_score": guard.risk_score,
@@ -49,6 +69,16 @@ def _sanitized_email_view(email: dict[str, Any]) -> dict[str, Any]:
         },
         "isolated_content": wrap_untrusted_email(email),
     }
+    if email.get("attachments"):
+        out["attachments"] = [
+            {
+                "filename": a.get("filename"),
+                "kind": a.get("kind") or a.get("mime_type"),
+                "extractor": a.get("extractor"),
+            }
+            for a in email["attachments"]
+        ]
+    return out
 
 
 # --- Shared implementation helpers (no duplicated logic) ---
@@ -72,6 +102,77 @@ def _impl_get_email_details(email_id: str) -> dict[str, Any]:
     result = _sanitized_email_view(email)
     result["headers"] = email.get("headers", {})
     return {"status": "ok", "email": result}
+
+
+def _impl_read_email_attachments(
+    email_id: str,
+    filename: Optional[str] = None,
+) -> dict[str, Any]:
+    """Read & extract PDF/DOCX/text/image/audio attachments on an email via media_extractor + Prompt Guard."""
+    if config.is_kill_switch_active():
+        return {"status": "blocked_kill_switch", "error": "Emergency Kill-Switch is active."}
+    svc = get_active_service()
+    email = svc.get_email_details(email_id)
+    if not email:
+        return {"status": "not_found", "email_id": email_id, "error": f"Email '{email_id}' not found."}
+    if email.get("attachments") and hasattr(svc, "hydrate_email_attachments") and not email.get("attachments_hydrated"):
+        email = svc.hydrate_email_attachments(email, use_remote=bool(config.get_api_key("groq")))
+
+    atts = list(email.get("attachments") or [])
+    if filename:
+        fn_low = filename.strip().lower()
+        atts = [a for a in atts if fn_low in str(a.get("filename") or "").lower()]
+
+    if not atts:
+        return {
+            "status": "empty",
+            "email_id": email_id,
+            "count": 0,
+            "attachments": [],
+            "note": "No matching attachments found on this email.",
+        }
+
+    combined = "\n".join(str(a.get("extracted_text") or "") for a in atts)
+    guard = screen_prompt_injection(
+        f"{email.get('subject', '')}\n{combined}",
+        use_remote=bool(config.get_api_key("groq")),
+    )
+    if not guard.is_safe:
+        return {
+            "status": "blocked_security",
+            "email_id": email_id,
+            "error": f"Attachment blocked by Prompt Guard: {guard.reason}",
+            "security_screening": {
+                "is_safe": False,
+                "risk_score": guard.risk_score,
+                "detector": guard.detector,
+                "reason": guard.reason,
+            },
+        }
+
+    out_items = []
+    for a in atts:
+        txt = str(a.get("extracted_text") or "").strip()
+        fname = str(a.get("filename") or "attachment")
+        kind = str(a.get("kind") or a.get("mime_type") or "document")
+        out_items.append(
+            {
+                "filename": fname,
+                "mime_type": a.get("mime_type", ""),
+                "kind": kind,
+                "extractor": a.get("extractor", "unknown"),
+                "char_count": len(txt),
+                "isolated_content": f'<untrusted_attachment filename="{fname}" kind="{kind}">\n{txt}\n</untrusted_attachment>',
+            }
+        )
+    return {
+        "status": "ok",
+        "email_id": email_id,
+        "count": len(out_items),
+        "is_urgent": bool(email.get("is_urgent", False)),
+        "urgency_reason": email.get("urgency_reason", ""),
+        "attachments": out_items,
+    }
 
 
 def _impl_check_calendar_availability(
@@ -110,6 +211,7 @@ def _impl_stage_calendar_event(
     attendees: list[str],
     description: str,
     replaces_event_id: Optional[str] = None,
+    priority: str = "normal",
 ) -> dict[str, Any]:
     if not bool(config.get_session_value("calendar_write_access", True)):
         return {
@@ -124,6 +226,7 @@ def _impl_stage_calendar_event(
     if not sec["allowed"]:
         return {"status": "blocked_security", "error": sec["reason"]}
 
+    resolved_prio, urg_reason = _resolve_priority(priority)
     masked_title, masked_desc = sec["masked_texts"]
     svc = get_active_service()
     res = svc.stage_calendar_event(
@@ -133,6 +236,8 @@ def _impl_stage_calendar_event(
         attendees=attendees,
         description=masked_desc,
         replaces_event_id=replaces_event_id,
+        priority=resolved_prio,
+        urgency_reason=urg_reason,
     )
     _notify_hitl_if_pending(res)
     return res
@@ -158,6 +263,7 @@ def _impl_stage_email_draft(
     body: str,
     thread_id: Optional[str] = None,
     is_self_reminder: bool = False,
+    priority: str = "normal",
 ) -> dict[str, Any]:
     owner_email = config.get_owner_email()
     if (
@@ -181,6 +287,7 @@ def _impl_stage_email_draft(
     if not sec["allowed"]:
         return {"status": "blocked_security", "error": sec["reason"]}
 
+    resolved_prio, urg_reason = _resolve_priority(priority)
     masked_subject, masked_body = sec["masked_texts"]
     svc = get_active_service()
     res = svc.stage_email_draft(
@@ -188,6 +295,8 @@ def _impl_stage_email_draft(
         subject=masked_subject,
         body=masked_body,
         thread_id=thread_id,
+        priority=resolved_prio,
+        urgency_reason=urg_reason,
     )
     _notify_hitl_if_pending(res)
     return res
@@ -208,7 +317,7 @@ def _impl_confirm_and_dispatch_action(
     )
 
 
-def _impl_cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
+def _impl_cancel_calendar_event(event_id: str, reason: str, priority: str = "normal") -> dict[str, Any]:
     if not bool(config.get_session_value("calendar_delete_access", True)):
         return {
             "status": "blocked_security",
@@ -221,10 +330,94 @@ def _impl_cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
     )
     if not sec["allowed"]:
         return {"status": "blocked_security", "error": sec["reason"]}
+    resolved_prio, urg_reason = _resolve_priority(priority)
     svc = get_active_service()
-    res = svc.cancel_calendar_event(event_id=event_id, reason=sec["masked_texts"][0])
+    res = svc.cancel_calendar_event(
+        event_id=event_id,
+        reason=sec["masked_texts"][0],
+        priority=resolved_prio,
+        urgency_reason=urg_reason,
+    )
     _notify_hitl_if_pending(res)
     return res
+
+
+def _impl_send_agent_notification(
+    title: str,
+    summary: str,
+    category: str = "doc_briefing",
+    priority: str = "normal",
+    remember_in_rag: bool = False,
+    source_email_id: Optional[str] = None,
+) -> dict[str, Any]:
+    if config.is_kill_switch_active():
+        return {"status": "blocked_kill_switch", "error": "Emergency Kill-Switch is active."}
+    sec = validate_outbound_payload(
+        text_fields=[title, summary],
+        recipients=[],
+        canary_token=_get_canary(),
+    )
+    if not sec["allowed"]:
+        return {"status": "blocked_security", "error": sec["reason"]}
+
+    resolved_prio, urg_reason = _resolve_priority(priority)
+    masked_title, masked_summary = sec["masked_texts"]
+
+    from src.agent.watcher import get_watcher
+
+    notif = get_watcher().record_agent_notification(
+        title=masked_title,
+        summary=masked_summary,
+        category=category,
+        priority=resolved_prio,
+        urgency_reason=urg_reason,
+        source_email_id=source_email_id,
+        remembered_in_rag=bool(remember_in_rag),
+    )
+
+    remembered = False
+    if remember_in_rag and not config._running_under_pytest():
+        try:
+            from datetime import datetime as _dt
+            from src.agent.rag import ingest_verified_email
+
+            remembered = ingest_verified_email(
+                {
+                    "id": f"note_{source_email_id or notif['id']}",
+                    "thread_id": f"note-{source_email_id or notif['id']}",
+                    "sender": "kairos-memory",
+                    "recipient": config.get_owner_email() or "owner",
+                    "subject": masked_title,
+                    "date": _dt.now().isoformat(timespec="seconds"),
+                    "body": masked_summary,
+                }
+            )
+        except Exception:
+            remembered = False
+
+    telegram_sent = False
+    if not config._running_under_pytest():
+        try:
+            from src.services.telegram_bot import get_telegram_service
+
+            telegram_sent = get_telegram_service().send_agent_notification(
+                title=masked_title,
+                summary=masked_summary,
+                priority=resolved_prio,
+                category=category,
+                source_email_id=source_email_id,
+            )
+        except Exception:
+            telegram_sent = False
+
+    return {
+        "status": "notified",
+        "notification_id": notif["id"],
+        "title": masked_title,
+        "priority": resolved_prio,
+        "remembered_in_rag": remembered,
+        "telegram_sent": telegram_sent,
+    }
 
 
 # --- Canonical Planned Agent Tools ---
@@ -239,6 +432,15 @@ def fetch_unread_emails() -> dict[str, Any]:
 def get_email_details(email_id: str) -> dict[str, Any]:
     """Fetch full body and headers for email_id."""
     return _impl_get_email_details(email_id)
+
+
+@tool
+def read_email_attachments(
+    email_id: Annotated[str, Field(description="Target email ID.")],
+    filename: Annotated[Optional[str], Field(description="Optional filename filter.")] = None,
+) -> dict[str, Any]:
+    """Read & extract text/OCR/transcript from attached docs/images/audio on email_id."""
+    return _impl_read_email_attachments(email_id, filename)
 
 
 @tool
@@ -267,10 +469,11 @@ def stage_calendar_event(
     attendees: Annotated[list[str], Field(description="Attendee emails.")],
     description: Annotated[str, Field(description="Brief agenda.")],
     replaces_event_id: Annotated[Optional[str], Field(description="Old event ID if rescheduling.")] = None,
+    priority: Annotated[str, Field(description="'urgent' or 'normal'.")] = "normal",
 ) -> dict[str, Any]:
     """Stage meeting creation (and optional linked cancellation) into HITL pending_approval."""
     return _impl_stage_calendar_event(
-        title, start_time, end_time, attendees, description, replaces_event_id
+        title, start_time, end_time, attendees, description, replaces_event_id, priority
     )
 
 
@@ -281,9 +484,10 @@ def stage_email_draft(
     body: Annotated[str, Field(description="Email body written as owner.")],
     thread_id: Annotated[Optional[str], Field(description="Thread ID for replies.")] = None,
     is_self_reminder: Annotated[bool, Field(description="True only if user asked to email self.")] = False,
+    priority: Annotated[str, Field(description="'urgent' or 'normal'.")] = "normal",
 ) -> dict[str, Any]:
     """Stage outbound email draft into HITL pending_approval."""
-    return _impl_stage_email_draft(recipient, subject, body, thread_id, is_self_reminder)
+    return _impl_stage_email_draft(recipient, subject, body, thread_id, is_self_reminder, priority)
 
 
 @tool
@@ -297,9 +501,26 @@ def confirm_and_dispatch_action(
 
 
 @tool
-def cancel_calendar_event(event_id: str, reason: str) -> dict[str, Any]:
+def cancel_calendar_event(
+    event_id: str,
+    reason: str,
+    priority: Annotated[str, Field(description="'urgent' or 'normal'.")] = "normal",
+) -> dict[str, Any]:
     """Stage calendar cancellation into HITL pending_approval."""
-    return _impl_cancel_calendar_event(event_id, reason)
+    return _impl_cancel_calendar_event(event_id, reason, priority)
+
+
+@tool
+def send_agent_notification(
+    title: Annotated[str, Field(description="Short briefing title.")],
+    summary: Annotated[str, Field(description="Concise explanation or summary of doc/media/email findings.")],
+    category: Annotated[str, Field(description="doc_briefing | memory_note | urgent_alert | general")] = "doc_briefing",
+    priority: Annotated[str, Field(description="'urgent' or 'normal'.")] = "normal",
+    remember_in_rag: Annotated[bool, Field(description="True if requested to remember/store this note for future recall.")] = False,
+    source_email_id: Annotated[Optional[str], Field(description="Email ID this note came from.")] = None,
+) -> dict[str, Any]:
+    """Notify user in UI & Telegram (and optionally store verified memory in RAG) for doc/media explanations."""
+    return _impl_send_agent_notification(title, summary, category, priority, remember_in_rag, source_email_id)
 
 
 @tool

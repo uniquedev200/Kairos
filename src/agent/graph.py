@@ -14,6 +14,7 @@ MUTATING_TOOLS: set[str] = {
     "stage_email_draft",
     "cancel_calendar_event",
     "confirm_and_dispatch_action",
+    "send_agent_notification",
 }
 
 _ACTION_CLAIM_RE = re.compile(
@@ -58,7 +59,8 @@ from src.monitoring.observers import get_langchain_callbacks
 from src.monitoring.otel import get_tracer
 from src.security.dlp import contains_canary_leak, mask_pii
 from src.security.guard import screen_prompt_injection
-from src.tools.office_tools import set_active_canary
+from src.services.media_extractor import detect_email_urgency
+from src.tools.office_tools import set_active_canary, set_active_urgency
 from src.tools.registry import bind_tools_to_llm, get_tool_map
 
 _LLM_CACHE_LOCK = threading.Lock()
@@ -402,6 +404,76 @@ def _extract_tokens(msg: AIMessage) -> tuple[int, int, int]:
     return in_tok, out_tok, total_tok
 
 
+def build_media_trace_step(
+    email: Optional[dict[str, Any]],
+    latency_ms: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a Langfuse-compatible Monitor span describing extracted email attachments (None when absent)."""
+    if not isinstance(email, dict):
+        return None
+    atts = email.get("attachments") or []
+    if not atts:
+        return None
+
+    files_summary: list[dict[str, Any]] = []
+    extractors: list[str] = []
+    total_chars = 0
+    for att in atts:
+        if not isinstance(att, dict):
+            continue
+        fname = str(att.get("filename") or "attachment")
+        ext_name = str(att.get("extractor") or att.get("kind") or "raw")
+        txt = str(att.get("extracted_text") or "")
+        total_chars += len(txt)
+        if ext_name not in extractors:
+            extractors.append(ext_name)
+        files_summary.append(
+            {
+                "filename": fname,
+                "mime_type": str(att.get("mime_type") or ""),
+                "kind": str(att.get("kind") or "document"),
+                "extractor": ext_name,
+                "char_count": len(txt),
+                "preview": txt[:320],
+            }
+        )
+
+    if not files_summary:
+        return None
+
+    ms = float(latency_ms if latency_ms is not None else email.get("_hydration_latency_ms") or 0.0)
+    hydrated = bool(email.get("attachments_hydrated") or any(a.get("extracted_text") for a in atts if isinstance(a, dict)))
+    desc = ", ".join(
+        f"{f['filename']} ({f['extractor']}, {f['char_count']} chars)" for f in files_summary
+    )
+    return {
+        "span_type": "media",
+        "node": "media_reader",
+        "status": (
+            f"read ({len(files_summary)} file{'s' if len(files_summary) != 1 else ''})"
+            if hydrated
+            else f"detected ({len(files_summary)} file{'s' if len(files_summary) != 1 else ''})"
+        ),
+        "detail": f"Extracted {len(files_summary)} attachment(s): {desc}",
+        "input": {
+            "email_id": email.get("id", ""),
+            "attachments": [
+                {"filename": f["filename"], "mime_type": f["mime_type"], "kind": f["kind"]}
+                for f in files_summary
+            ],
+        },
+        "output": {
+            "count": len(files_summary),
+            "hydrated": hydrated,
+            "extractors": extractors,
+            "total_chars": total_chars,
+            "files": files_summary,
+        },
+        "latency_ms": round(ms, 1),
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def build_agent_graph(
     llm: Optional[Any] = None,
     checkpointer: Optional[Any] = None,
@@ -438,6 +510,15 @@ def build_agent_graph(
                     "timestamp": datetime.now().isoformat(timespec="seconds"),
                 }
             )
+
+            media_step = build_media_trace_step(state.get("current_email"))
+            if media_step is not None:
+                with tracer.start_as_current_span("node.media_reader") as mspan:
+                    m_out = media_step.get("output") or {}
+                    mspan.set_attribute("media.count", int(m_out.get("count", 0)))
+                    mspan.set_attribute("media.total_chars", int(m_out.get("total_chars", 0)))
+                    mspan.set_attribute("media.hydrated", bool(m_out.get("hydrated", False)))
+                events.append(media_step)
 
             if config.is_kill_switch_active() or state.get("kill_switch_active"):
                 span.set_attribute("security.kill_switch", True)
@@ -1277,6 +1358,13 @@ def run_agent_turn(
     started_at = datetime.now().isoformat(timespec="seconds")
     t_run0 = time.perf_counter()
 
+    cur_em = current_email or {}
+    is_urgent_turn = bool(cur_em.get("is_urgent"))
+    urg_reason = str(cur_em.get("urgency_reason") or "")
+    if not is_urgent_turn:
+        is_urgent_turn, urg_reason = detect_email_urgency(body=user_message)
+    set_active_urgency("urgent" if is_urgent_turn else "normal", urg_reason)
+
     # Track live accumulated state as nodes stream one-by-one
     live_state: dict[str, Any] = {
         "messages": [],
@@ -1411,6 +1499,8 @@ def run_agent_turn(
                     }
                 )
             raise
+        finally:
+            set_active_urgency("normal", "")
 
     # Read final checkpointed messages so saved_history reflects RemoveMessage pruning
     try:

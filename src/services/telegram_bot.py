@@ -21,12 +21,20 @@ def _format_hitl_message(record: dict[str, Any], mode: str) -> str:
     action_type = str(record.get("action_type", ""))
     payload = record.get("payload") or {}
     mode_tag = mode.upper()
+    is_urgent = str(record.get("priority", "normal")).lower() == "urgent"
+    urgent_banner = "🚨 URGENT PRIORITY HITL APPROVAL 🚨\n" if is_urgent else ""
+    urgency_line = (
+        f"Priority: URGENT ({record.get('urgency_reason')})\n"
+        if is_urgent and record.get("urgency_reason")
+        else ("Priority: URGENT\n" if is_urgent else "")
+    )
 
     if action_type == "calendar_event":
         attendees = ", ".join(payload.get("attendees") or []) or "None"
         extra = f"\nReplaces Event: {payload.get('replaces_event_id')}" if payload.get("replaces_event_id") else ""
         return (
-            f"📅 HITL Calendar Approval ({mode_tag})\n"
+            f"{urgent_banner}📅 HITL Calendar Approval ({mode_tag})\n"
+            f"{urgency_line}"
             f"Action ID: {action_id}\n"
             f"Title: {payload.get('title', 'Meeting')}\n"
             f"Time: {payload.get('start_time', '')} → {payload.get('end_time', '')}\n"
@@ -36,7 +44,8 @@ def _format_hitl_message(record: dict[str, Any], mode: str) -> str:
     if action_type == "email_draft":
         body_preview = str(payload.get("body", ""))[:400]
         return (
-            f"✉️ HITL Email Draft Approval ({mode_tag})\n"
+            f"{urgent_banner}✉️ HITL Email Draft Approval ({mode_tag})\n"
+            f"{urgency_line}"
             f"Action ID: {action_id}\n"
             f"To: {payload.get('recipient', '')}\n"
             f"Subject: {payload.get('subject', '')}\n\n"
@@ -44,12 +53,17 @@ def _format_hitl_message(record: dict[str, Any], mode: str) -> str:
         )
     if action_type == "calendar_cancellation":
         return (
-            f"🗓️ HITL Cancellation Approval ({mode_tag})\n"
+            f"{urgent_banner}🗓️ HITL Cancellation Approval ({mode_tag})\n"
+            f"{urgency_line}"
             f"Action ID: {action_id}\n"
             f"Event: {payload.get('event_title') or payload.get('event_id', '')}\n"
             f"Reason: {payload.get('reason', 'Schedule update')}"
         )
-    return f"🔔 HITL Approval Required ({mode_tag})\nAction ID: {action_id}\nType: {action_type}"
+    return (
+        f"{urgent_banner}🔔 HITL Approval Required ({mode_tag})\n"
+        f"{urgency_line}"
+        f"Action ID: {action_id}\nType: {action_type}"
+    )
 
 
 class TelegramBotService:
@@ -176,6 +190,34 @@ class TelegramBotService:
         }
         try:
             self.send_message(msg_text, chat_id=prof["chat_id"], reply_markup=keyboard)
+            self._last_error = None
+            return True
+        except Exception as exc:
+            self._last_error = str(exc)
+            return False
+
+    def send_agent_notification(
+        self,
+        title: str,
+        summary: str,
+        priority: str = "normal",
+        category: str = "doc_briefing",
+        source_email_id: Optional[str] = None,
+    ) -> bool:
+        """Send an informational / document-memory briefing alert to Telegram if enabled."""
+        prof = config.get_telegram_profile()
+        if not (prof["enabled"] and prof["configured"]):
+            return False
+        is_urgent = str(priority or "normal").lower() == "urgent"
+        prefix = "🚨 URGENT AGENT NOTIFICATION 🚨" if is_urgent else "📌 Kairos Agent Notification"
+        src_line = f"\nSource Email ID: {source_email_id}" if source_email_id else ""
+        msg_text = (
+            f"{prefix} ({config.get_agent_mode().upper()})\n"
+            f"[{category.replace('_', ' ').title()}] {title}{src_line}\n\n"
+            f"{summary[:3000]}"
+        )
+        try:
+            self.send_message(msg_text, chat_id=prof["chat_id"])
             self._last_error = None
             return True
         except Exception as exc:

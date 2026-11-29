@@ -98,6 +98,7 @@ class InjectEmailRequest(BaseModel):
     body: str
     recipient: str = "me@agentware.ai"
     auto_process: bool = True
+    attachments: Optional[list[dict[str, Any]]] = None
 
 
 class HITLDecisionRequest(BaseModel):
@@ -318,10 +319,19 @@ def inject_email(req: InjectEmailRequest) -> dict[str, Any]:
         subject=req.subject,
         body=req.body,
         recipient=req.recipient,
+        attachments=req.attachments,
     )
     if req.auto_process and config.get_agent_mode() == "demo":
         get_watcher().trigger_now()
     return {"email": created, "auto_triggered": bool(req.auto_process and config.get_agent_mode() == "demo")}
+
+
+@app.post("/api/notifications/clear")
+def clear_agent_notifications() -> dict[str, Any]:
+    w = get_watcher()
+    with w._lock:
+        w.agent_notifications.clear()
+    return {"cleared": True}
 
 
 @app.post("/api/sandbox/reset")

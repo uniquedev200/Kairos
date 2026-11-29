@@ -14,6 +14,8 @@ from src.tools.office_tools import (
     get_email_details,
     list_calendar_events,
     query_email_history_tool,
+    read_email_attachments,
+    send_agent_notification,
     stage_calendar_event,
     stage_email_draft,
 )
@@ -34,11 +36,13 @@ def get_registered_tools(
     tools.extend(
         [
             get_email_details,
+            read_email_attachments,
             check_calendar_availability,
             list_calendar_events,
             stage_calendar_event,
             stage_email_draft,
             cancel_calendar_event,
+            send_agent_notification,
             query_email_history_tool,
         ]
     )

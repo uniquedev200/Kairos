@@ -57,20 +57,38 @@ export default function HitlQueueView({ stateData, onDecideHitl, onEditHitl }) {
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 max-h-[430px] overflow-y-auto pr-1">
-            {pending.map((item) => (
+            {pending.map((item) => {
+              const isUrgent = item.priority === "urgent";
+              return (
               <div
                 key={item.action_id}
-                className="p-5 rounded-2xl bg-[#F8F9FB] border border-[#ECEEF2] flex flex-col justify-between"
+                className={`p-5 rounded-2xl border flex flex-col justify-between ${
+                  isUrgent
+                    ? "bg-[#FEF2F2]/70 border-[#FCA5A5]"
+                    : "bg-[#F8F9FB] border-[#ECEEF2]"
+                }`}
               >
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-3">
-                    <span className="px-3 py-1 rounded-full bg-white border border-[#E5E7EB] text-xs font-bold text-[#141519]">
-                      {item.action_type.replace("_", " ").toUpperCase()}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {isUrgent && (
+                        <span className="px-2.5 py-1 rounded-full bg-[#DC2626] text-white text-[11px] font-extrabold">
+                          🚨 URGENT PRIORITY
+                        </span>
+                      )}
+                      <span className="px-3 py-1 rounded-full bg-white border border-[#E5E7EB] text-xs font-bold text-[#141519]">
+                        {item.action_type.replace("_", " ").toUpperCase()}
+                      </span>
+                    </div>
                     <span className="px-3 py-1 rounded-full bg-[#FFEDD5] text-[#C2410C] text-[11px] font-bold">
                       pending_approval
                     </span>
                   </div>
+                  {isUrgent && item.urgency_reason && (
+                    <div className="text-[11px] font-semibold text-[#991B1B] mb-2">
+                      {item.urgency_reason}
+                    </div>
+                  )}
 
                   {editingId === item.action_id ? (
                     <div className="space-y-2 mb-4">
@@ -130,7 +148,8 @@ export default function HitlQueueView({ stateData, onDecideHitl, onEditHitl }) {
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

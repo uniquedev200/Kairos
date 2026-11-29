@@ -120,9 +120,16 @@ def wrap_untrusted_email(email: dict[str, Any]) -> str:
     sender = html.escape(str(email.get("sender", "unknown")))
     subject = html.escape(str(email.get("subject", "")))
     safe_body = body.replace("</untrusted_email_body>", "[ESCAPED_END_TAG]")
+    att_block = ""
+    if email.get("attachments"):
+        from src.services.media_extractor import format_attachments_for_prompt
+
+        formatted = format_attachments_for_prompt(email.get("attachments"))
+        if formatted:
+            att_block = "\n\n" + formatted.replace("</untrusted_email_body>", "[ESCAPED_END_TAG]")
     return (
         f'<untrusted_email_body id="{email_id}" sender="{sender}" subject="{subject}">\n'
-        f"{safe_body}\n"
+        f"{safe_body}{att_block}\n"
         f"</untrusted_email_body>"
     )
 

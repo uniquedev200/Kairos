@@ -87,6 +87,8 @@ export const api = {
   refreshLiveWorkspace: () => request("/api/live/refresh", { method: "POST" }),
   clearUpcomingEvents: (days = 4) =>
     request(`/api/calendar/clear-upcoming?days=${days}`, { method: "POST" }),
+  clearAgentNotifications: () =>
+    request("/api/notifications/clear", { method: "POST" }),
   getRagStatus: () => request("/api/rag/status"),
   syncRagEmails: (limit = 20, email_addresses = []) =>
     request("/api/rag/sync", {

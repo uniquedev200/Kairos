@@ -10,7 +10,8 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from src import config
-from src.services.base import BaseCalendarService, BaseEmailService
+from src.services.base import BaseCalendarService, BaseEmailService, sort_hitl_queue
+from src.services.media_extractor import detect_email_urgency, extract_attachment_content
 from src.services.calendar_policy import (
     evaluate_calendar_availability,
     find_pending_cancellation,
@@ -147,7 +148,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 "drafts": copy.deepcopy(self.drafts),
                 "sent_emails": copy.deepcopy(self.sent_emails),
                 "events": copy.deepcopy(self.events),
-                "hitl_queue": copy.deepcopy(self.hitl_queue),
+                "hitl_queue": sort_hitl_queue(copy.deepcopy(self.hitl_queue)),
             }
 
     def inject_email(
@@ -156,10 +157,35 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         subject: str,
         body: str,
         recipient: str = "me@agentware.ai",
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        """Inject a custom email into the sandbox inbox for live testing."""
+        """Inject a custom email (with optional doc/media attachments) into the sandbox inbox."""
         with self._lock:
             email_id = f"email_{uuid.uuid4().hex[:6]}"
+            parsed_attachments: list[dict[str, Any]] = []
+            for raw_att in attachments or []:
+                if not isinstance(raw_att, dict):
+                    continue
+                if raw_att.get("extracted_text"):
+                    parsed_attachments.append(dict(raw_att))
+                else:
+                    import base64 as _b64
+
+                    raw_b64 = str(raw_att.get("data_base64") or "")
+                    if raw_b64:
+                        raw_bytes = _b64.b64decode(raw_b64)
+                    else:
+                        raw_bytes = str(raw_att.get("content") or "").encode("utf-8")
+                    parsed_attachments.append(
+                        extract_attachment_content(
+                            filename=str(raw_att.get("filename") or "attachment.txt"),
+                            mime_type=str(raw_att.get("mime_type") or ""),
+                            data_bytes=raw_bytes,
+                            use_remote=bool(config.get_api_key("groq")),
+                        )
+                    )
+            att_text = "\n".join(a.get("extracted_text", "") for a in parsed_attachments)
+            is_urgent, urg_reason = detect_email_urgency(subject, body, att_text)
             item = {
                 "id": email_id,
                 "thread_id": f"thread_{uuid.uuid4().hex[:6]}",
@@ -169,7 +195,11 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 "body": body,
                 "received_at": datetime.now().isoformat(timespec="seconds"),
                 "is_unread": True,
-                "labels": ["inbox", "injected"],
+                "labels": ["inbox", "injected"] + (["urgent"] if is_urgent else []),
+                "attachments": parsed_attachments,
+                "attachments_hydrated": bool(parsed_attachments),
+                "is_urgent": is_urgent,
+                "urgency_reason": urg_reason,
                 "headers": {
                     "From": sender.strip(),
                     "To": recipient.strip(),
@@ -178,6 +208,10 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             }
             self.emails.insert(0, item)
             return copy.deepcopy(item)
+
+    def hydrate_email_attachments(self, email: dict[str, Any], use_remote: bool = False) -> dict[str, Any]:
+        """Zero-overhead helper for parity with GoogleWorkspaceLiveService."""
+        return email
 
     def mark_email_read(self, email_id: str) -> None:
         with self._lock:
@@ -206,9 +240,12 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             action_id = f"act_{uuid.uuid4().hex[:8]}"
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
             payload = {
                 "recipient": recipient,
                 "subject": subject,
@@ -219,6 +256,8 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 "action_id": action_id,
                 "action_type": "email_draft",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "payload": payload,
             }
@@ -277,10 +316,13 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             norm_start = _parse_iso(start_time).isoformat(timespec="seconds")
             norm_end = _parse_iso(end_time).isoformat(timespec="seconds")
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
             excl = [replaces_event_id] if replaces_event_id else None
             avail = self.check_calendar_availability(norm_start, norm_end, exclude_event_ids=excl)
             action_id = f"act_{uuid.uuid4().hex[:8]}"
@@ -306,6 +348,8 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                     cancel_res = self.cancel_calendar_event(
                         replaces_event_id,
                         reason=f"Rescheduled to {norm_start}",
+                        priority=norm_priority,
+                        urgency_reason=urgency_reason,
                     )
                     if cancel_res.get("status") == "pending_approval":
                         linked_cancellation = cancel_res
@@ -314,6 +358,8 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                 "action_id": action_id,
                 "action_type": "calendar_event",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "conflict_detected": not avail["available"],
                 "conflicts": avail.get("conflicts", []),
@@ -324,7 +370,13 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             self.hitl_queue.append(copy.deepcopy(record))
             return copy.deepcopy(record)
 
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
         with self._lock:
             existing = find_pending_cancellation(self.hitl_queue, event_id)
             if existing is not None:
@@ -336,10 +388,13 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                     "error": f"Event '{event_id}' not found or already cancelled.",
                 }
             action_id = f"act_{uuid.uuid4().hex[:8]}"
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
             record = {
                 "action_id": action_id,
                 "action_type": "calendar_cancellation",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "payload": {
                     "event_id": event_id,

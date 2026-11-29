@@ -20,7 +20,8 @@ from typing import Any, Optional
 import httpx
 
 from src import config
-from src.services.base import BaseCalendarService, BaseEmailService
+from src.services.base import BaseCalendarService, BaseEmailService, sort_hitl_queue
+from src.services.media_extractor import detect_email_urgency, extract_attachment_content
 from src.services.calendar_policy import (
     evaluate_calendar_availability,
     find_pending_cancellation,
@@ -138,6 +139,42 @@ def _extract_bare_email(val: str) -> str:
     return (m.group(1) if m else str(val or "")).strip()
 
 
+def _collect_attachment_descriptors(payload: dict[str, Any], out: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+    """Collect attachment descriptors in RAM without network calls (0ms latency for non-attachment mail)."""
+    items = out if out is not None else []
+    if not payload:
+        return items
+    mime = str(payload.get("mimeType") or "application/octet-stream")
+    filename = str(payload.get("filename") or "").strip()
+    if not filename:
+        for hdr in payload.get("headers") or []:
+            hname = str(hdr.get("name") or "").lower()
+            hval = str(hdr.get("value") or "")
+            if hname in ("content-disposition", "content-type") and hval:
+                m_fn = re.search(r'(?:filename|name)\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', hval, re.IGNORECASE)
+                if m_fn:
+                    filename = m_fn.group(1).strip()
+                    break
+    body_obj = payload.get("body") or {}
+    att_id = body_obj.get("attachmentId")
+    raw_data = body_obj.get("data")
+    is_binary_media = mime.lower().startswith(("application/pdf", "application/vnd.", "application/msword", "image/", "audio/", "video/"))
+    if (filename and (att_id or raw_data)) or (att_id and is_binary_media):
+        resolved_name = filename or f"attachment.{mime.split('/')[-1].split(';')[0] or 'bin'}"
+        items.append(
+            {
+                "attachment_id": att_id,
+                "filename": resolved_name,
+                "mime_type": mime,
+                "size": int(body_obj.get("size") or 0),
+                **({"inline_data": raw_data} if raw_data else {}),
+            }
+        )
+    for part in payload.get("parts") or []:
+        _collect_attachment_descriptors(part, items)
+    return items
+
+
 def _normalize_gmail_message(msg: dict[str, Any]) -> dict[str, Any]:
     payload = msg.get("payload") or {}
     headers = {h["name"]: h["value"] for h in payload.get("headers", []) if "name" in h and "value" in h}
@@ -156,16 +193,23 @@ def _normalize_gmail_message(msg: dict[str, Any]) -> dict[str, Any]:
         else datetime.now().isoformat(timespec="seconds")
     )
     label_ids = list(msg.get("labelIds") or [])
+    subject = headers.get("Subject", "(No Subject)")
+    attachments = _collect_attachment_descriptors(payload)
+    is_urgent, urgency_reason = detect_email_urgency(subject=subject, body=body)
     return {
         "id": msg["id"],
         "thread_id": msg.get("threadId"),
         "sender": bare_sender,
         "recipient": headers.get("To", "me"),
-        "subject": headers.get("Subject", "(No Subject)"),
+        "subject": subject,
         "body": body,
         "received_at": received_iso,
         "is_unread": "UNREAD" in label_ids,
         "labels": label_ids,
+        "attachments": attachments,
+        "attachments_hydrated": False,
+        "is_urgent": is_urgent,
+        "urgency_reason": urgency_reason,
         "headers": {
             "From": headers.get("From", bare_sender),
             "To": headers.get("To", "me"),
@@ -308,6 +352,64 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
             fetched = list(pool.map(lambda s: _fetch_one(s["id"]), stubs))
         return [item for item in fetched if item is not None]
 
+    def hydrate_email_attachments(
+        self,
+        email: dict[str, Any],
+        use_remote: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Fetch and extract attachment text/media ONLY when attachments are present (0ms on normal mail)."""
+        if not email or not email.get("attachments") or email.get("attachments_hydrated"):
+            return email
+
+        descriptors = list(email.get("attachments") or [])[:4]
+        msg_id = str(email.get("id") or "")
+        remote_flag = bool(config.get_api_key("groq")) if use_remote is None else bool(use_remote)
+
+        def _load_one(desc: dict[str, Any]) -> dict[str, Any]:
+            if desc.get("extracted_text"):
+                return desc
+            raw_b64 = desc.get("inline_data")
+            if not raw_b64 and desc.get("attachment_id") and msg_id:
+                try:
+                    att_resp = self._request(
+                        "GET",
+                        f"{GMAIL_BASE}/messages/{msg_id}/attachments/{desc['attachment_id']}",
+                    )
+                    raw_b64 = att_resp.get("data", "")
+                except Exception as exc:
+                    return {
+                        "filename": desc.get("filename", "attachment"),
+                        "mime_type": desc.get("mime_type", "application/octet-stream"),
+                        "kind": "error",
+                        "extracted_text": f"[Could not download attachment: {exc}]",
+                    }
+            if not raw_b64:
+                return desc
+            padded = str(raw_b64) + "=" * ((4 - len(str(raw_b64)) % 4) % 4)
+            raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+            return extract_attachment_content(
+                filename=str(desc.get("filename") or "attachment"),
+                mime_type=str(desc.get("mime_type") or ""),
+                data_bytes=raw_bytes,
+                use_remote=remote_flag,
+            )
+
+        with ThreadPoolExecutor(max_workers=min(3, len(descriptors))) as pool:
+            extracted = list(pool.map(_load_one, descriptors))
+
+        email["attachments"] = extracted
+        email["attachments_hydrated"] = True
+        att_text = "\n".join(str(a.get("extracted_text") or "") for a in extracted)
+        is_urgent, urg_reason = detect_email_urgency(
+            subject=str(email.get("subject") or ""),
+            body=str(email.get("body") or ""),
+            attachment_text=att_text,
+        )
+        email["is_urgent"] = bool(email.get("is_urgent") or is_urgent)
+        if is_urgent and not email.get("urgency_reason"):
+            email["urgency_reason"] = urg_reason
+        return email
+
     def get_email_details(self, email_id: str) -> Optional[dict[str, Any]]:
         try:
             raw = self._request(
@@ -315,7 +417,8 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                 f"{GMAIL_BASE}/messages/{email_id}",
                 params={"format": "full"},
             )
-            return _normalize_gmail_message(raw)
+            norm = _normalize_gmail_message(raw)
+            return self.hydrate_email_attachments(norm)
         except Exception:
             return None
 
@@ -336,6 +439,8 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             raw_mime = _build_rfc2822_raw(recipient=recipient, subject=subject, body=body)
@@ -345,12 +450,15 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
 
             created = self._request("POST", f"{GMAIL_BASE}/drafts", json=draft_body)
             gmail_draft_id = created.get("id", "")
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
 
             action_id = f"act_{uuid.uuid4().hex[:8]}"
             record = {
                 "action_id": action_id,
                 "action_type": "email_draft",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "payload": {
                     "recipient": recipient,
@@ -440,10 +548,13 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         with self._lock:
             norm_start = parse_iso(start_time).isoformat(timespec="seconds")
             norm_end = parse_iso(end_time).isoformat(timespec="seconds")
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
             replaces_id = (
                 replaces_event_id.strip()
                 if replaces_event_id and replaces_event_id.strip().lower() not in ("none", "null", "")
@@ -472,6 +583,8 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                     cancel_res = self.cancel_calendar_event(
                         replaces_id,
                         reason=f"Rescheduled to {norm_start}",
+                        priority=norm_priority,
+                        urgency_reason=urgency_reason,
                     )
                     if cancel_res.get("status") == "pending_approval":
                         linked_cancellation = cancel_res
@@ -480,6 +593,8 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                 "action_id": action_id,
                 "action_type": "calendar_event",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "conflict_detected": not avail["available"],
                 "conflicts": avail.get("conflicts", []),
@@ -491,7 +606,13 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
             self._save_hitl()
             return copy.deepcopy(record)
 
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
         with self._lock:
             clean_id = str(event_id or "").strip()
             existing = find_pending_cancellation(self.hitl_queue, clean_id)
@@ -511,10 +632,13 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                 return {"status": "error", "error": f"Google Calendar event '{clean_id}' not found."}
 
             action_id = f"act_{uuid.uuid4().hex[:8]}"
+            norm_priority = "urgent" if str(priority or "normal").lower() == "urgent" else "normal"
             record = {
                 "action_id": action_id,
                 "action_type": "calendar_cancellation",
                 "status": "pending_approval",
+                "priority": norm_priority,
+                **({"urgency_reason": urgency_reason} if urgency_reason else {}),
                 "created_at": datetime.now().isoformat(timespec="seconds"),
                 "payload": {
                     "event_id": clean_id,
@@ -909,7 +1033,7 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                 "drafts": drafts,
                 "sent_emails": sent_emails,
                 "events": events,
-                "hitl_queue": copy.deepcopy(self.hitl_queue),
+                "hitl_queue": sort_hitl_queue(copy.deepcopy(self.hitl_queue)),
                 "provider": "google_workspace_oauth",
                 "sync_started_at": get_live_sync_checkpoint(),
             }
@@ -923,7 +1047,7 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
 
         with self._lock:
             now = time.time()
-            hitl_copy = copy.deepcopy(self.hitl_queue)
+            hitl_copy = sort_hitl_queue(copy.deepcopy(self.hitl_queue))
             if self._snapshot_cache is not None:
                 snap = copy.deepcopy(self._snapshot_cache)
                 snap["hitl_queue"] = hitl_copy

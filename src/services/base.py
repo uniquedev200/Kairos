@@ -6,6 +6,16 @@ from abc import ABC, abstractmethod
 from typing import Any, Optional
 
 
+def sort_hitl_queue(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prioritize pending_approval items marked 'urgent' at the top while keeping chronological order."""
+    def _rank(item: dict[str, Any]) -> tuple[int, int]:
+        is_pending = 0 if item.get("status") == "pending_approval" else 1
+        is_urgent = 0 if str(item.get("priority", "normal")).lower() == "urgent" else 1
+        return (is_pending, is_urgent)
+
+    return sorted(items, key=_rank)
+
+
 class BaseEmailService(ABC):
     """Abstract interface for email inbox, drafting, and dispatch operations."""
 
@@ -17,6 +27,14 @@ class BaseEmailService(ABC):
     def get_email_details(self, email_id: str) -> Optional[dict[str, Any]]:
         """Return full body, headers, and participant metadata for a target message."""
 
+    def hydrate_email_attachments(
+        self,
+        email: dict[str, Any],
+        use_remote: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Lazily hydrate attachment contents when attachments exist (no-op by default)."""
+        return email
+
     @abstractmethod
     def stage_email_draft(
         self,
@@ -24,6 +42,8 @@ class BaseEmailService(ABC):
         subject: str,
         body: str,
         thread_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         """Stage an email reply or outreach into the HITL queue with status pending_approval."""
 
@@ -58,11 +78,19 @@ class BaseCalendarService(ABC):
         attendees: list[str],
         description: str,
         replaces_event_id: Optional[str] = None,
+        priority: str = "normal",
+        urgency_reason: str = "",
     ) -> dict[str, Any]:
         """Validate parameters and stage a meeting creation payload into the HITL queue."""
 
     @abstractmethod
-    def cancel_calendar_event(self, event_id: str, reason: str) -> dict[str, Any]:
+    def cancel_calendar_event(
+        self,
+        event_id: str,
+        reason: str,
+        priority: str = "normal",
+        urgency_reason: str = "",
+    ) -> dict[str, Any]:
         """Stage an event cancellation into the HITL queue with status pending_approval."""
 
     @abstractmethod

@@ -835,7 +835,7 @@ def test_token_efficiency_compaction_preserves_reasoning_anchors():
     watcher_tools = get_registered_tools(allow_auto_dispatch=False, include_fetch_unread=False)
     assert any(t.name == "fetch_unread_emails" for t in chat_tools)
     assert all(t.name != "fetch_unread_emails" for t in watcher_tools)
-    assert len(json.dumps([convert_to_openai_tool(t) for t in watcher_tools])) < 3750
+    assert len(json.dumps([convert_to_openai_tool(t) for t in watcher_tools])) < 5600
 
     # 2. Mutating tool ToolMessage omits echoed email body/description while keeping action anchors
     staged = {
