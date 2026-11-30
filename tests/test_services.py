@@ -1774,6 +1774,54 @@ def test_app_mode_policy_and_utc_clock_alignment(monkeypatch):
         config._RUNTIME_SETTINGS.pop("agent_mode", None)
 
 
+def test_observability_callbacks_and_focus_block_boundary():
+    from fastapi.testclient import TestClient
+    from src.agent.prompts import build_system_prompt
+    from src.monitoring.observers import invalidate_callbacks_cache
+    from src.server import app
+    from src.services.calendar_policy import evaluate_calendar_availability
+
+    # 1. Focus block 13:00-14:00 must NOT block 14:00-15:00 with phantom buffer overlap
+    prev = dict(config._RUNTIME_SETTINGS)
+    try:
+        config.set_session_value("focus_block_start", "13:00")
+        config.set_session_value("focus_block_end", "14:00")
+        config.set_session_value("enforce_focus_block", True)
+        av = evaluate_calendar_availability(
+            [], [], "2026-12-01T14:00:00", "2026-12-01T15:00:00", buffer_minutes=15
+        )
+        assert av["available"] is True
+        assert av["conflicts"] == []
+        assert "policy_note" in av
+        sp = build_system_prompt("CANARY-TOK", mode="demo")
+        assert "available=true" in sp.lower()
+
+        # 2. Saving Langfuse + LangSmith settings activates both callback adapters without errors
+        client = TestClient(app)
+        res = client.post(
+            "/api/settings",
+            json={
+                "langfuse_enabled": True,
+                "langfuse_public_key": "pk-lf-unit-test",
+                "langfuse_secret_key": "sk-lf-unit-test",
+                "langfuse_host": "http://localhost:3000",
+                "langsmith_enabled": True,
+                "langsmith_api_key": "lsv2_unit_test",
+                "langsmith_project": "kairos-unit",
+            },
+        )
+        assert res.status_code == 200
+        obs = res.json().get("observability") or {}
+        assert obs["langfuse_enabled"] is True
+        assert obs["langsmith_enabled"] is True
+        assert not obs.get("langfuse_error")
+        assert not obs.get("langsmith_error")
+    finally:
+        config._RUNTIME_SETTINGS.clear()
+        config._RUNTIME_SETTINGS.update(prev)
+        invalidate_callbacks_cache()
+
+
 
 
 

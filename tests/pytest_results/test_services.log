@@ -8,41 +8,42 @@ cachedir: .pytest_cache
 rootdir: /home/suraj/Projects/inbox-calendar-agent
 plugins: arize-phoenix-client-3.8.0, langsmith-0.14.17, deepeval-4.3.6, platformdirs-4.14.5, repeat-0.9.4, rerunfailures-16.7, xdist-3.8.0, anyio-4.16.0, asyncio-1.5.0
 asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-collecting ... collected 33 items
+collecting ... collected 34 items
 
-tests/test_services.py::test_seed_fixtures_and_reset PASSED              [  3%]
-tests/test_services.py::test_calendar_conflict_and_buffer_padding PASSED [  6%]
-tests/test_services.py::test_hitl_staging_and_dispatch_lifecycle PASSED  [  9%]
-tests/test_services.py::test_cancel_event_and_live_stubs PASSED          [ 12%]
-tests/test_services.py::test_kill_switch_blocks_tool_execution PASSED    [ 15%]
-tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl PASSED [ 18%]
-tests/test_services.py::test_fastapi_inject_email_and_state_endpoints PASSED [ 21%]
-tests/test_services.py::test_persistent_multi_turn_chat_memory PASSED    [ 24%]
-tests/test_services.py::test_sliding_window_pruning_and_config PASSED    [ 27%]
-tests/test_services.py::test_live_step_streaming_and_demo_boot_reset PASSED [ 30%]
-tests/test_services.py::test_reschedule_cap_override_and_single_call_slot_suggestions PASSED [ 33%]
-tests/test_services.py::test_post_end_postgres_queue_and_google_oauth_endpoints PASSED [ 36%]
-tests/test_services.py::test_live_sync_checkpoint_filtering_and_nonblocking_snapshot PASSED [ 39%]
-tests/test_services.py::test_self_recipient_validation_and_external_attendees_metadata PASSED [ 42%]
-tests/test_services.py::test_reschedule_dedup_cancellation_and_410_resilience PASSED [ 45%]
-tests/test_services.py::test_clear_upcoming_calendar_events_endpoint PASSED [ 48%]
-tests/test_services.py::test_gmail_domain_persistent_settings_and_live_ledger_persistence PASSED [ 51%]
-tests/test_services.py::test_qwen_only_catalog_and_hallucination_grounding_guard PASSED [ 54%]
-tests/test_services.py::test_watcher_rate_limit_cooldown_and_error_trace_finalization PASSED [ 57%]
-tests/test_services.py::test_token_efficiency_compaction_preserves_reasoning_anchors PASSED [ 60%]
-tests/test_services.py::test_restore_live_state_does_not_replay_old_emails_as_fresh_activity PASSED [ 63%]
-tests/test_services.py::test_calendar_query_grounding_guard_forces_list_calendar_events PASSED [ 66%]
-tests/test_services.py::test_demo_sandbox_mailbox_and_calendar_endpoints_isolated_from_live PASSED [ 69%]
-tests/test_services.py::test_email_query_grounding_guard_forces_history_tool_and_returns_real_sandbox_mail PASSED [ 72%]
-tests/test_services.py::test_read_and_reschedule_guards_do_not_spoil_valid_outputs PASSED [ 75%]
-tests/test_services.py::test_work_hours_and_focus_block_enforcement_and_draft_reply_slots PASSED [ 78%]
-tests/test_services.py::test_always_on_security_exact_email_allowlist_and_graceful_chat_errors PASSED [ 81%]
-tests/test_services.py::test_fast_post_hitl_close_and_zero_retry_hang PASSED [ 84%]
-tests/test_services.py::test_grounding_guards_general_action_claims_and_outreach_clarifications PASSED [ 87%]
-tests/test_services.py::test_no_reply_detection_preserves_actionable_emails PASSED [ 90%]
-tests/test_services.py::test_newsletter_quote_isolation_and_mid_turn_security_halt PASSED [ 93%]
-tests/test_services.py::test_env_driven_provider_and_preferred_model_resolution PASSED [ 96%]
-tests/test_services.py::test_app_mode_policy_and_utc_clock_alignment PASSED [100%]Running teardown with pytest sessionfinish...
+tests/test_services.py::test_seed_fixtures_and_reset PASSED              [  2%]
+tests/test_services.py::test_calendar_conflict_and_buffer_padding PASSED [  5%]
+tests/test_services.py::test_hitl_staging_and_dispatch_lifecycle PASSED  [  8%]
+tests/test_services.py::test_cancel_event_and_live_stubs PASSED          [ 11%]
+tests/test_services.py::test_kill_switch_blocks_tool_execution PASSED    [ 14%]
+tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl PASSED [ 17%]
+tests/test_services.py::test_fastapi_inject_email_and_state_endpoints PASSED [ 20%]
+tests/test_services.py::test_persistent_multi_turn_chat_memory PASSED    [ 23%]
+tests/test_services.py::test_sliding_window_pruning_and_config PASSED    [ 26%]
+tests/test_services.py::test_live_step_streaming_and_demo_boot_reset PASSED [ 29%]
+tests/test_services.py::test_reschedule_cap_override_and_single_call_slot_suggestions PASSED [ 32%]
+tests/test_services.py::test_post_end_postgres_queue_and_google_oauth_endpoints PASSED [ 35%]
+tests/test_services.py::test_live_sync_checkpoint_filtering_and_nonblocking_snapshot PASSED [ 38%]
+tests/test_services.py::test_self_recipient_validation_and_external_attendees_metadata PASSED [ 41%]
+tests/test_services.py::test_reschedule_dedup_cancellation_and_410_resilience PASSED [ 44%]
+tests/test_services.py::test_clear_upcoming_calendar_events_endpoint PASSED [ 47%]
+tests/test_services.py::test_gmail_domain_persistent_settings_and_live_ledger_persistence PASSED [ 50%]
+tests/test_services.py::test_qwen_only_catalog_and_hallucination_grounding_guard PASSED [ 52%]
+tests/test_services.py::test_watcher_rate_limit_cooldown_and_error_trace_finalization PASSED [ 55%]
+tests/test_services.py::test_token_efficiency_compaction_preserves_reasoning_anchors PASSED [ 58%]
+tests/test_services.py::test_restore_live_state_does_not_replay_old_emails_as_fresh_activity PASSED [ 61%]
+tests/test_services.py::test_calendar_query_grounding_guard_forces_list_calendar_events PASSED [ 64%]
+tests/test_services.py::test_demo_sandbox_mailbox_and_calendar_endpoints_isolated_from_live PASSED [ 67%]
+tests/test_services.py::test_email_query_grounding_guard_forces_history_tool_and_returns_real_sandbox_mail PASSED [ 70%]
+tests/test_services.py::test_read_and_reschedule_guards_do_not_spoil_valid_outputs PASSED [ 73%]
+tests/test_services.py::test_work_hours_and_focus_block_enforcement_and_draft_reply_slots PASSED [ 76%]
+tests/test_services.py::test_always_on_security_exact_email_allowlist_and_graceful_chat_errors PASSED [ 79%]
+tests/test_services.py::test_fast_post_hitl_close_and_zero_retry_hang PASSED [ 82%]
+tests/test_services.py::test_grounding_guards_general_action_claims_and_outreach_clarifications PASSED [ 85%]
+tests/test_services.py::test_no_reply_detection_preserves_actionable_emails PASSED [ 88%]
+tests/test_services.py::test_newsletter_quote_isolation_and_mid_turn_security_halt PASSED [ 91%]
+tests/test_services.py::test_env_driven_provider_and_preferred_model_resolution PASSED [ 94%]
+tests/test_services.py::test_app_mode_policy_and_utc_clock_alignment PASSED [ 97%]
+tests/test_services.py::test_observability_callbacks_and_focus_block_boundary PASSED [100%]Running teardown with pytest sessionfinish...
 
 
 =============================== warnings summary ===============================
@@ -72,4 +73,4 @@ tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_services.xml -
-====================== 33 passed, 641 warnings in 14.36s =======================
+====================== 34 passed, 641 warnings in 16.07s =======================

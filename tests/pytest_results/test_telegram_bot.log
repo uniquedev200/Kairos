@@ -36,4 +36,4 @@ tests/test_telegram_bot.py::test_telegram_late_setup_after_skip_stays_enabled_an
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_telegram_bot.xml -
-======================= 5 passed, 639 warnings in 0.42s ========================
+======================= 5 passed, 639 warnings in 0.46s ========================

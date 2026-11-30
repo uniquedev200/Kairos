@@ -132,8 +132,8 @@ from src import config
 from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer, sync_turn_to_postgres_async
 from src.agent.prompts import build_system_prompt
 from src.agent.state import AgentState
-from src.monitoring.observers import get_langchain_callbacks
-from src.monitoring.otel import get_tracer
+from src.monitoring.observers import flush_observability_callbacks, get_langchain_callbacks
+from src.monitoring.otel import force_flush_otel, get_tracer
 from src.security.dlp import contains_canary_leak, mask_pii
 from src.security.guard import screen_prompt_injection
 from src.services.media_extractor import detect_email_urgency
@@ -1909,10 +1909,17 @@ def run_agent_turn(
             )
 
         live_cb_tok = _LIVE_NODE_EVENT_CB.set(_emit_live_substep if on_step is not None else None)
+        root_callbacks = get_langchain_callbacks()
+        stream_cfg: dict[str, Any] = {
+            "configurable": {"thread_id": thread_id},
+            "run_name": f"kairos.{resolved_mode}.turn",
+        }
+        if root_callbacks:
+            stream_cfg["callbacks"] = root_callbacks
         try:
             for chunk in compiled.stream(
                 initial_input,
-                config={"configurable": {"thread_id": thread_id}},
+                config=stream_cfg,
                 stream_mode="updates",
             ):
                 for _node_name, update in chunk.items():
@@ -1997,6 +2004,8 @@ def run_agent_turn(
             set_active_urgency("normal", "")
             set_active_known_recipients(None)
             set_active_service_mode(None)
+            flush_observability_callbacks()
+            force_flush_otel()
 
     # Read final checkpointed messages so saved_history reflects RemoveMessage pruning
     try:

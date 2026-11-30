@@ -381,4 +381,6 @@ def evaluate_calendar_availability(
         result["open_windows_on_date"] = open_windows_on_date
         if next_available_day is not None:
             result["next_available_day"] = next_available_day
+    else:
+        result["policy_note"] = "Slot is free and clears all scheduled events, buffer padding, and focus blocks."
     return result

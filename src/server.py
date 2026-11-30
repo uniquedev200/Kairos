@@ -29,7 +29,14 @@ from src.agent.persistence import get_checkpointer, get_postgres_sync_status
 from src.agent.rag import clear_rag_data, get_rag_status, record_rag_sync, sync_sender_history
 from src.agent.watcher import get_watcher
 from src.monitoring.observers import init_observability_callbacks, invalidate_callbacks_cache
-from src.monitoring.otel import clear_spans, export_traces_to_json, get_exported_spans, init_otel_tracer
+from src.monitoring.otel import (
+    clear_spans,
+    export_traces_to_json,
+    get_exported_spans,
+    get_otlp_status,
+    init_otel_tracer,
+    sync_otlp_exporter,
+)
 from src.monitoring.phoenix_setup import get_phoenix_status, init_phoenix
 from src.services.google_live import get_google_live_service
 from src.services.google_oauth import (
@@ -52,7 +59,10 @@ async def lifespan(app: FastAPI):
     config.load_persistent_settings()
     set_live_sync_checkpoint()
     init_otel_tracer()
+    sync_otlp_exporter()
     init_observability_callbacks()
+    if config.get_session_value("phoenix_enabled", True) and not config._running_under_pytest():
+        init_phoenix()
     watcher = get_watcher()
     watcher.start()
     tg = get_telegram_service()
@@ -265,6 +275,7 @@ def get_state() -> dict[str, Any]:
         snapshot = get_mock_service().get_state_snapshot()
 
     watcher_status = get_watcher().get_status()
+    obs_status = init_observability_callbacks()
     return {
         "settings": config.get_all_runtime_settings(),
         "provider_models": config.PROVIDER_MODELS,
@@ -275,6 +286,13 @@ def get_state() -> dict[str, Any]:
         "otel_spans": get_exported_spans()[-60:],
         "phoenix_url": f"http://localhost:{config.PHOENIX_PORT}",
         "phoenix": get_phoenix_status(),
+        "observability": {
+            "langfuse_enabled": bool(obs_status.get("langfuse_enabled")),
+            "langsmith_enabled": bool(obs_status.get("langsmith_enabled")),
+            "langfuse_error": obs_status.get("langfuse_error"),
+            "langsmith_error": obs_status.get("langsmith_error"),
+            "otlp": get_otlp_status(),
+        },
         "giskard_report_exists": (config.TESTS_DIR / "giskard_security_scan_report.html").exists(),
         "rag_status": get_rag_status(include_count=False),
         "messaging": {
@@ -676,6 +694,25 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         env_updates["TELEGRAM_LAST_NAME"] = str(data["telegram_last_name"])
     if data.get("telegram_bot_token"):
         env_updates["TELEGRAM_BOT_TOKEN"] = str(data["telegram_bot_token"])
+    if data.get("groq_api_key"):
+        env_updates["GROQ_API_KEY"] = str(data["groq_api_key"])
+    if data.get("openai_api_key"):
+        env_updates["OPENAI_API_KEY"] = str(data["openai_api_key"])
+    if data.get("anthropic_api_key"):
+        env_updates["ANTHROPIC_API_KEY"] = str(data["anthropic_api_key"])
+    if data.get("langfuse_public_key"):
+        env_updates["LANGFUSE_PUBLIC_KEY"] = str(data["langfuse_public_key"])
+    if data.get("langfuse_secret_key"):
+        env_updates["LANGFUSE_SECRET_KEY"] = str(data["langfuse_secret_key"])
+    if data.get("langfuse_host"):
+        env_updates["LANGFUSE_HOST"] = str(data["langfuse_host"])
+        env_updates["LANGFUSE_BASE_URL"] = str(data["langfuse_host"])
+    if data.get("langsmith_api_key"):
+        env_updates["LANGSMITH_API_KEY"] = str(data["langsmith_api_key"])
+    if data.get("langsmith_project"):
+        env_updates["LANGSMITH_PROJECT"] = str(data["langsmith_project"])
+    if data.get("otlp_endpoint"):
+        env_updates["OTEL_EXPORTER_OTLP_ENDPOINT"] = str(data["otlp_endpoint"])
     if env_updates:
         config.upsert_env_vars(env_updates)
     if config.get_telegram_profile()["enabled"]:
@@ -684,6 +721,7 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         if (data.get("telegram_chat_id") or "").strip() or tg_channel_on:
             tg.flush_pending_hitl(non_blocking=True)
     config.save_persistent_settings()
+    otlp_status = sync_otlp_exporter()
     invalidate_callbacks_cache()
     obs_status = init_observability_callbacks()
     if data.get("phoenix_enabled") and not config._running_under_pytest():
@@ -695,6 +733,8 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
             "langfuse_enabled": bool(obs_status.get("langfuse_enabled")),
             "langsmith_enabled": bool(obs_status.get("langsmith_enabled")),
             "langfuse_error": obs_status.get("langfuse_error"),
+            "langsmith_error": obs_status.get("langsmith_error"),
+            "otlp": otlp_status,
         },
     }
 

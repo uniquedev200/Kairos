@@ -103,4 +103,4 @@ tests/test_security_giskard.py::test_giskard_security_scan_and_export_html_repor
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/giskard_results/junit.xml -
-======================= 1 passed, 659 warnings in 2.54s ========================
+======================= 1 passed, 659 warnings in 2.87s ========================

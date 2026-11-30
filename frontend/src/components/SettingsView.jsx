@@ -1044,6 +1044,7 @@ export default function SettingsView({
                 try {
                   const res = await api.launchPhoenix();
                   setPhoenixOn(true);
+                  if (onRefresh) await onRefresh();
                   setNotice(
                     res?.started
                       ? `Arize Phoenix paired & streaming at ${res.url}`
@@ -1086,10 +1087,21 @@ export default function SettingsView({
           />
         </div>
 
+        {(stateData?.observability?.langfuse_error ||
+          stateData?.observability?.langsmith_error ||
+          stateData?.observability?.otlp?.error) && (
+          <div className="p-3 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#991B1B]">
+            Observability sync error:{" "}
+            {stateData?.observability?.langfuse_error ||
+              stateData?.observability?.langsmith_error ||
+              stateData?.observability?.otlp?.error}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
             <label className="block text-xs font-semibold text-[#6B7280] mb-1">
-              Langfuse Public Key
+              Langfuse Public Key {s.langfuse_configured ? "(Configured)" : ""}
             </label>
             <input
               type="password"
@@ -1101,7 +1113,7 @@ export default function SettingsView({
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#6B7280] mb-1">
-              Langfuse Secret Key
+              Langfuse Secret Key {s.langfuse_configured ? "(Configured)" : ""}
             </label>
             <input
               type="password"
@@ -1124,7 +1136,7 @@ export default function SettingsView({
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#6B7280] mb-1">
-              LangSmith API Key
+              LangSmith API Key {s.langsmith_configured ? "(Configured)" : ""}
             </label>
             <input
               type="password"

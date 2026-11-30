@@ -19,6 +19,13 @@ from src import config
 _LOCK = threading.Lock()
 _EXPORTER: InMemorySpanExporter | None = None
 _PROVIDER: TracerProvider | None = None
+_CONFIGURED_OTLP_KEYS: set[tuple[str, str]] = set()
+_OTLP_STATUS: dict[str, Any] = {
+    "enabled": False,
+    "endpoint": "",
+    "protocol": "gRPC",
+    "error": None,
+}
 
 
 def init_otel_tracer(service_name: str = "inbox-calendar-agent") -> TracerProvider:
@@ -105,3 +112,77 @@ def export_traces_to_json(traces_dir: Path | None = None) -> Path:
     }
     out_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
     return out_path
+
+
+def get_otlp_status() -> dict[str, Any]:
+    """Return active OTLP exporter configuration status."""
+    return dict(_OTLP_STATUS)
+
+
+def sync_otlp_exporter() -> dict[str, Any]:
+    """Attach an OTLP gRPC or HTTP/protobuf span exporter when otlp_enabled is True."""
+    global _OTLP_STATUS
+    enabled = bool(config.get_session_value("otlp_enabled", False))
+    endpoint = str(config.get_session_value("otlp_endpoint", "http://localhost:4317") or "").strip()
+    protocol = str(config.get_session_value("otlp_protocol", "gRPC") or "gRPC").strip()
+
+    if not enabled or not endpoint or config._running_under_pytest():
+        _OTLP_STATUS = {
+            "enabled": False,
+            "endpoint": endpoint,
+            "protocol": protocol,
+            "error": None,
+        }
+        return get_otlp_status()
+
+    provider = init_otel_tracer()
+    key = (protocol.lower(), endpoint)
+    with _LOCK:
+        if key not in _CONFIGURED_OTLP_KEYS:
+            try:
+                if "http" in protocol.lower():
+                    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                        OTLPSpanExporter as HttpOTLPExporter,
+                    )
+
+                    ep = endpoint if endpoint.rstrip("/").endswith("/v1/traces") else f"{endpoint.rstrip('/')}/v1/traces"
+                    exporter = HttpOTLPExporter(endpoint=ep)
+                else:
+                    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+                        OTLPSpanExporter as GrpcOTLPExporter,
+                    )
+
+                    exporter = GrpcOTLPExporter(endpoint=endpoint, insecure=endpoint.startswith("http://"))
+
+                provider.add_span_processor(SimpleSpanProcessor(exporter))
+                _CONFIGURED_OTLP_KEYS.add(key)
+                _OTLP_STATUS = {
+                    "enabled": True,
+                    "endpoint": endpoint,
+                    "protocol": protocol,
+                    "error": None,
+                }
+            except Exception as exc:
+                _OTLP_STATUS = {
+                    "enabled": False,
+                    "endpoint": endpoint,
+                    "protocol": protocol,
+                    "error": str(exc),
+                }
+        else:
+            _OTLP_STATUS = {
+                "enabled": True,
+                "endpoint": endpoint,
+                "protocol": protocol,
+                "error": None,
+            }
+    return get_otlp_status()
+
+
+def force_flush_otel() -> None:
+    """Flush active OTel tracer provider spans cleanly."""
+    if _PROVIDER is not None and not config._running_under_pytest():
+        try:
+            _PROVIDER.force_flush(timeout_millis=1500)
+        except Exception:
+            pass
