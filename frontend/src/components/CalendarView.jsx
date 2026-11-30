@@ -23,6 +23,13 @@ function pad2(n) {
   return String(n).padStart(2, "0");
 }
 
+function toDateStrInTz(d, useUtc) {
+  if (useUtc) {
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  }
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
 function toLocalDateStr(d) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
@@ -89,7 +96,8 @@ export default function CalendarView({ stateData, onRefresh }) {
 
   const settings = stateData?.settings || {};
   const isLive = settings.agent_mode === "live";
-  const ownerEmail = stateData?.google_oauth?.email || "theuniquedev@gmail.com";
+  const ownerEmail = stateData?.google_oauth?.email || "connected Google account";
+  const isUtc = !settings.user_timezone || settings.user_timezone.includes("UTC");
   const bufferMin = settings.buffer_padding_minutes ?? 15;
   const workStart = settings.work_hours_start || "09:00";
   const workEnd = settings.work_hours_end || "18:00";
@@ -114,7 +122,7 @@ export default function CalendarView({ stateData, onRefresh }) {
   const [evStatus, setEvStatus] = useState("confirmed");
   const [savingEv, setSavingEv] = useState(false);
 
-  const todayStr = toLocalDateStr(new Date());
+  const todayStr = toDateStrInTz(new Date(), isUtc);
   const weekStart = useMemo(() => getWeekStart(anchorDate), [anchorDate]);
   const weekDays = useMemo(
     () => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)),
@@ -137,7 +145,9 @@ export default function CalendarView({ stateData, onRefresh }) {
   }, [events]);
 
   const now = new Date();
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  const nowMinutes = isUtc
+    ? now.getUTCHours() * 60 + now.getUTCMinutes()
+    : now.getHours() * 60 + now.getMinutes();
   const nowTop = ((nowMinutes - START_HOUR * 60) / 60) * HOUR_HEIGHT;
   const focusTop = ((parseMinutesFromHHMM(focusStart) - START_HOUR * 60) / 60) * HOUR_HEIGHT;
   const focusHeight =
@@ -304,7 +314,11 @@ export default function CalendarView({ stateData, onRefresh }) {
               {/* Sticky Day Column Headers */}
               <div className="grid grid-cols-[64px_repeat(7,minmax(0,1fr))] border-b border-[#ECEEF2] bg-[#FAFBFD]">
                 <div className="p-2 text-[10px] font-semibold text-[#9CA3AF] flex items-end justify-center border-r border-[#ECEEF2]">
-                  {settings.user_timezone?.includes("IST") ? "IST" : "LOCAL"}
+                  {isUtc
+                    ? "UTC"
+                    : settings.user_timezone?.includes("IST")
+                    ? "IST"
+                    : "LOCAL"}
                 </div>
                 {weekDays.map((day) => {
                   const dStr = toLocalDateStr(day);
@@ -350,7 +364,7 @@ export default function CalendarView({ stateData, onRefresh }) {
                       <div
                         key={h}
                         style={{ top: `${i * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
-                        className="relative"
+                        className="absolute inset-x-0"
                       >
                         <span className="absolute -top-2 right-2 text-[10px] font-medium text-[#6B7280]">
                           {i > 0 ? formatHourGutter(h) : ""}

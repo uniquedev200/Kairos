@@ -199,8 +199,9 @@ export default function SetupModeView({
   }, [stateData]);
 
   const oauth = stateData?.google_oauth || {};
-  const isConnected = Boolean(oauth.connected);
-  const isConfigured = Boolean(oauth.configured);
+  const demoOnly = Boolean(stateData?.settings?.demo_only_enforced);
+  const isConnected = !demoOnly && Boolean(oauth.connected);
+  const isConfigured = !demoOnly && Boolean(oauth.configured);
   const tgStatus = stateData?.messaging?.telegram || {};
   const isBotAlreadySetup = Boolean(
     stateData?.messaging?.onboarding_done || (tgStatus.configured && tgStatus.chat_id)
@@ -304,6 +305,14 @@ export default function SetupModeView({
           </div>
         )}
 
+        {demoOnly && (
+          <div className="p-3.5 rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] text-xs font-semibold text-[#92400E] flex items-center gap-2.5">
+            <span>
+              Hosted Demo Notice: This live deployment runs in Demo-Only mode and uses the Groq API (subject to per-minute token &amp; rate limits).
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
           {/* Demo Mode Card */}
           <section className="rounded-[28px] border border-[#ECEEF2] bg-[#F9FAFB] p-6 sm:p-7 flex flex-col justify-between shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
@@ -378,7 +387,11 @@ export default function SetupModeView({
           </section>
 
           {/* Live Google Workspace Card */}
-          <section className="rounded-[28px] border border-[#ECEEF2] bg-[#F9FAFB] p-6 sm:p-7 flex flex-col justify-between shadow-[0_2px_12px_rgba(15,23,42,0.03)]">
+          <section
+            className={`rounded-[28px] border border-[#ECEEF2] p-6 sm:p-7 flex flex-col justify-between shadow-[0_2px_12px_rgba(15,23,42,0.03)] ${
+              demoOnly ? "bg-[#F3F4F6] opacity-65 grayscale-[30%]" : "bg-[#F9FAFB]"
+            }`}
+          >
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EEF2FF] text-[#3730A3] text-xs font-bold">
@@ -386,12 +399,18 @@ export default function SetupModeView({
                 </span>
                 <span
                   className={`px-3 py-1 rounded-full text-[11px] font-bold ${
-                    isConnected
+                    demoOnly
+                      ? "bg-[#E5E7EB] text-[#374151]"
+                      : isConnected
                       ? "bg-[#A7F3D0] text-[#064E3B]"
                       : "bg-[#FEF3C7] text-[#92400E]"
                   }`}
                 >
-                  {isConnected ? `Connected · ${oauth.email || "Google"}` : "Sign In Required"}
+                  {demoOnly
+                    ? "Self-Host Required"
+                    : isConnected
+                    ? `Connected · ${oauth.email || "Google"}`
+                    : "Sign In Required"}
                 </span>
               </div>
 
@@ -446,13 +465,27 @@ export default function SetupModeView({
             </div>
 
             <div className="pt-5 space-y-3">
-              <div className="p-3 rounded-2xl bg-[#EEF2FF]/70 border border-[#C7D2FE] text-[11px] text-[#3730A3] leading-relaxed">
-                <strong>Self-Hosted OAuth Setup Note:</strong> Configure your own Google Cloud OAuth client in{" "}
-                <code>.env</code> (<code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, and{" "}
-                <code>GOOGLE_REDIRECT_URI=http://localhost:8000/api/oauth/google/callback</code>) and add your Gmail address to the OAuth client&apos;s Test Users / allowlist before signing in.
-              </div>
+              {demoOnly ? (
+                <div className="p-3 rounded-2xl bg-[#E5E7EB]/80 border border-[#D1D5DB] text-[11px] text-[#374151] leading-relaxed">
+                  <strong>Requires configuring OAuth:</strong> Live Gmail and Google Calendar access are disabled on this hosted demo. Please use the open-source repository to self-host with your own Google OAuth client and API support.
+                </div>
+              ) : (
+                <div className="p-3 rounded-2xl bg-[#EEF2FF]/70 border border-[#C7D2FE] text-[11px] text-[#3730A3] leading-relaxed">
+                  <strong>Self-Hosted OAuth Setup Note:</strong> Configure your own Google Cloud OAuth client in{" "}
+                  <code>.env</code> (<code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, and{" "}
+                  <code>GOOGLE_REDIRECT_URI=http://localhost:8000/api/oauth/google/callback</code>) and add your Gmail address to the OAuth client&apos;s Test Users / allowlist before signing in.
+                </div>
+              )}
               <div className="flex flex-wrap gap-3">
-              {!isConnected ? (
+              {demoOnly ? (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-full bg-[#9CA3AF] text-white text-xs sm:text-sm font-semibold cursor-not-allowed"
+                >
+                  Requires Configuring OAuth · Self-Host Repo for API Support
+                </button>
+              ) : !isConnected ? (
                 <button
                   type="button"
                   disabled={!isConfigured || connectingGoogle}

@@ -22,14 +22,16 @@ function ToggleRow({ label, hint, checked, onChange }) {
 
 export default function SettingsView({
   stateData,
+  onRefresh,
   onSaveSettings,
   onResetWorkingMemory,
   onResetMockState,
   onFullResetWorkspace,
 }) {
   const s = stateData?.settings || {};
-  const providerModels = stateData?.provider_models || {};
   const persistenceBackend = stateData?.watcher?.persistence_backend || "memory";
+  const configuredProviders = s.configured_providers || [];
+  const preferredModels = s.provider_preferred_models || {};
 
   // 1. Environment & Mode + LLM
   const [agentMode, setAgentMode] = useState(s.agent_mode || "demo");
@@ -37,14 +39,17 @@ export default function SettingsView({
   const [calendarProvider, setCalendarProvider] = useState(s.calendar_provider || "Mock In-Memory");
   const [killSwitch, setKillSwitch] = useState(Boolean(s.kill_switch_active));
   const [llmProvider, setLlmProvider] = useState(s.llm_provider || "groq");
-  const [llmModel, setLlmModel] = useState(s.llm_model || "qwen/qwen3.8-27b");
-  const [modelFallbackEnabled, setModelFallbackEnabled] = useState(s.model_fallback_enabled ?? false);
-  const [customModel, setCustomModel] = useState("");
   const [confirmFullReset, setConfirmFullReset] = useState(false);
   const [fullResetting, setFullResetting] = useState(false);
   const [groqKey, setGroqKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [anthropicKey, setAnthropicKey] = useState("");
+
+  useEffect(() => {
+    if (s.llm_provider) {
+      setLlmProvider(s.llm_provider);
+    }
+  }, [s.llm_provider]);
 
   // 2. HITL & Approval Routing
   const [reqEmailApp, setReqEmailApp] = useState(s.require_email_approval ?? true);
@@ -52,11 +57,26 @@ export default function SettingsView({
     s.require_meeting_approval || "External Attendees Only"
   );
   const [reqCancelApp, setReqCancelApp] = useState(s.require_cancel_approval ?? true);
-  const [channels, setChannels] = useState(s.approval_channels || ["Web UI Dashboard"]);
+  const [channels, setChannels] = useState(
+    (s.approval_channels || ["Web UI Dashboard"]).map((c) =>
+      c === "Telegram Bot" ? "Telegram" : c
+    )
+  );
   const [discordWebhook, setDiscordWebhook] = useState("");
   const [slackWebhook, setSlackWebhook] = useState("");
   const [telegramToken, setTelegramToken] = useState("");
   const [telegramChatId, setTelegramChatId] = useState(s.telegram_chat_id || "");
+
+  useEffect(() => {
+    if (s.telegram_chat_id && !telegramChatId) {
+      setTelegramChatId(s.telegram_chat_id);
+    }
+    if (Array.isArray(s.approval_channels)) {
+      setChannels(
+        s.approval_channels.map((c) => (c === "Telegram Bot" ? "Telegram" : c))
+      );
+    }
+  }, [s.telegram_chat_id, s.approval_channels]);
 
   // 3. Agent Permissions & Tool Scopes
   const [opScope, setOpScope] = useState(s.operational_scope || "Draft & Propose Only");
@@ -67,7 +87,7 @@ export default function SettingsView({
   );
 
   // 4. Calendar & Scheduling Business Rules
-  const [timezone, setTimezone] = useState(s.user_timezone || "Asia/Kolkata (IST)");
+  const [timezone, setTimezone] = useState(s.user_timezone || "UTC");
   const [workStart, setWorkStart] = useState(s.work_hours_start || "09:00");
   const [workEnd, setWorkEnd] = useState(s.work_hours_end || "18:00");
   const [workDays, setWorkDays] = useState(
@@ -180,8 +200,6 @@ export default function SettingsView({
   const [dbUrl, setDbUrl] = useState("");
   const [notice, setNotice] = useState("");
 
-  const availableModels = providerModels[llmProvider] || [llmModel];
-
   function toggleListItem(list, setter, item) {
     setter(list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
   }
@@ -194,8 +212,6 @@ export default function SettingsView({
       calendar_provider: calendarProvider,
       kill_switch_active: killSwitch,
       llm_provider: llmProvider,
-      llm_model: customModel.trim() || llmModel,
-      model_fallback_enabled: modelFallbackEnabled,
       ...(groqKey ? { groq_api_key: groqKey } : {}),
       ...(openaiKey ? { openai_api_key: openaiKey } : {}),
       ...(anthropicKey ? { anthropic_api_key: anthropicKey } : {}),
@@ -206,7 +222,10 @@ export default function SettingsView({
       ...(discordWebhook ? { discord_webhook_url: discordWebhook } : {}),
       ...(slackWebhook ? { slack_webhook_url: slackWebhook } : {}),
       ...(telegramToken ? { telegram_bot_token: telegramToken } : {}),
-      telegram_chat_id: telegramChatId,
+      ...(telegramChatId.trim() ? { telegram_chat_id: telegramChatId.trim() } : {}),
+      telegram_enabled:
+        channels.some((c) => c.toLowerCase().includes("telegram")) ||
+        Boolean(telegramChatId.trim()),
       operational_scope: opScope,
       calendar_write_access: calWrite,
       calendar_delete_access: calDelete,
@@ -292,8 +311,14 @@ export default function SettingsView({
                 <button
                   key={m.id}
                   type="button"
+                  disabled={m.id === "live" && Boolean(s.demo_only_enforced)}
+                  title={
+                    m.id === "live" && s.demo_only_enforced
+                      ? "Disabled in demo-only deployment (APP_MODE_POLICY=demo only)"
+                      : undefined
+                  }
                   onClick={() => setAgentMode(m.id)}
-                  className={`flex-1 py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer ${
+                  className={`flex-1 py-2 px-3 rounded-xl border text-xs font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                     agentMode === m.id
                       ? "bg-[#141519] text-white border-[#141519]"
                       : "bg-[#F8F9FB] text-[#4B5563] border-[#E5E7EB]"
@@ -339,51 +364,53 @@ export default function SettingsView({
             <label className="block text-xs font-semibold text-[#6B7280] mb-1.5">
               LLM Provider
             </label>
-            <select
-              value={llmProvider}
-              onChange={(e) => {
-                const nextP = e.target.value;
-                setLlmProvider(nextP);
-                setLlmModel((providerModels[nextP] || [""])[0]);
-              }}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs font-medium"
-            >
-              {Object.keys(providerModels).map((p) => (
-                <option key={p} value={p}>
-                  {p.toUpperCase()}
-                </option>
-              ))}
-            </select>
+            {configuredProviders.length === 0 ? (
+              <div className="w-full px-3.5 py-2.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-xs font-semibold text-[#991B1B]">
+                No API key present in .env
+              </div>
+            ) : configuredProviders.length === 1 ? (
+              <div className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs font-semibold text-[#141519]">
+                {configuredProviders[0].toUpperCase()} (Auto-selected from .env)
+              </div>
+            ) : (
+              <select
+                value={
+                  configuredProviders.includes(llmProvider)
+                    ? llmProvider
+                    : configuredProviders[0]
+                }
+                onChange={(e) => setLlmProvider(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs font-medium"
+              >
+                {configuredProviders.map((p) => (
+                  <option key={p} value={p}>
+                    {p.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
-          <div>
+          <div className="md:col-span-2">
             <label className="block text-xs font-semibold text-[#6B7280] mb-1.5">
-              Model Selection
+              Preferred Model (Configured via .env)
             </label>
-            <select
-              value={availableModels.includes(llmModel) ? llmModel : availableModels[0]}
-              onChange={(e) => setLlmModel(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs font-medium"
-            >
-              {availableModels.map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-[#6B7280] mb-1.5">
-              Custom Model Override
-            </label>
-            <input
-              type="text"
-              value={customModel}
-              onChange={(e) => setCustomModel(e.target.value)}
-              placeholder="Optional custom model ID"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs"
-            />
+            <div className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs text-[#374151] flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold">
+                {configuredProviders.length > 0
+                  ? preferredModels[
+                      configuredProviders.includes(llmProvider)
+                        ? llmProvider
+                        : configuredProviders[0]
+                    ] || s.llm_model
+                  : "—"}
+              </span>
+              <span className="text-[11px] text-[#6B7280]">
+                Set <code className="font-mono">GROQ_MODEL</code>,{" "}
+                <code className="font-mono">OPENAI_MODEL</code>, or{" "}
+                <code className="font-mono">ANTHROPIC_MODEL</code> in <code className="font-mono">.env</code>
+              </span>
+            </div>
           </div>
 
           <div>
@@ -423,13 +450,6 @@ export default function SettingsView({
             />
           </div>
         </div>
-
-        <ToggleRow
-          label="Automatic Model Fallback on Rate Limit"
-          hint="If the selected model hits a 429 TPM rate limit or is unavailable, try the next model in the provider catalog."
-          checked={modelFallbackEnabled}
-          onChange={setModelFallbackEnabled}
-        />
 
         <ToggleRow
           label="Emergency Kill Switch"
@@ -483,7 +503,7 @@ export default function SettingsView({
                 "Web UI Dashboard",
                 "Discord Webhook",
                 "Slack Block Kit",
-                "Telegram Bot",
+                "Telegram",
               ].map((ch) => (
                 <button
                   key={ch}
@@ -566,7 +586,7 @@ export default function SettingsView({
             </div>
           </div>
 
-          <TelegramSetupGuideCard stateData={stateData} />
+          <TelegramSetupGuideCard stateData={stateData} onSaved={onRefresh} />
         </div>
       </section>
 
@@ -664,8 +684,8 @@ export default function SettingsView({
               onChange={(e) => setTimezone(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] text-xs font-medium"
             >
-              <option>Asia/Kolkata (IST)</option>
               <option>UTC</option>
+              <option>Asia/Kolkata (IST)</option>
               <option>America/New_York (EST)</option>
               <option>America/Los_Angeles (PST)</option>
               <option>Europe/London (GMT)</option>

@@ -374,17 +374,41 @@ export function TelemetryView({ stateData, onLaunchPhoenix, onExportTraces, onCl
 
 export function TestRunnerView({ stateData, onRunTests }) {
   const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [activeSuite, setActiveSuite] = useState("");
   const [output, setOutput] = useState("");
   const [reportReady, setReportReady] = useState(Boolean(stateData?.giskard_report_exists));
 
   async function run(suite) {
     setRunning(true);
+    setActiveSuite(suite);
+    setProgress(3);
+    setOutput(`Starting ${suite} test run...\n`);
     try {
-      const res = await onRunTests(suite);
-      setOutput(`$ ${res.command} (exit ${res.returncode})\n\n${res.output}`);
-      setReportReady(Boolean(res.giskard_report_exists));
+      const lines = [];
+      const doneEv = await api.runTestsStream(suite, (ev) => {
+        if (typeof ev.progress === "number") {
+          setProgress(ev.progress);
+        }
+        if (ev.type === "start") {
+          setOutput(`$ ${ev.command}\n\n`);
+        } else if (ev.type === "line") {
+          lines.push(ev.line);
+          setOutput((prev) => `${prev}${ev.line}\n`);
+        } else if (ev.type === "done") {
+          setProgress(ev.returncode === 0 ? 100 : ev.progress || 100);
+          setReportReady(Boolean(ev.giskard_report_exists));
+          setOutput((prev) => `${prev}\n[Exited with code ${ev.returncode}]`);
+        }
+      });
+      if (!doneEv && onRunTests && lines.length === 0) {
+        const res = await onRunTests(suite);
+        setOutput(`$ ${res.command} (exit ${res.returncode})\n\n${res.output}`);
+        setProgress(100);
+        setReportReady(Boolean(res.giskard_report_exists));
+      }
     } catch (err) {
-      setOutput(err.message);
+      setOutput((prev) => `${prev}\nError: ${err.message}`);
     } finally {
       setRunning(false);
     }
@@ -426,6 +450,25 @@ export function TestRunnerView({ stateData, onRunTests }) {
           </button>
         ))}
       </div>
+
+      {(running || progress > 0) && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold text-[#4B5563]">
+            <span>
+              {running ? `Running ${activeSuite}...` : `Completed (${activeSuite})`}
+            </span>
+            <span>{progress}%</span>
+          </div>
+          <div className="w-full h-2.5 rounded-full bg-[#F1F3F5] overflow-hidden">
+            <div
+              className={`h-full transition-all duration-300 rounded-full ${
+                running ? "bg-[#2563EB]" : "bg-[#10B981]"
+              }`}
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {output && (
         <pre className="p-4 rounded-2xl bg-[#111827] text-[#E5E7EB] text-xs overflow-auto h-[380px]">

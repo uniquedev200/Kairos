@@ -19,6 +19,7 @@ from src.services.media_extractor import detect_email_urgency, extract_attachmen
 from src.services.calendar_policy import (
     evaluate_calendar_availability,
     find_pending_cancellation,
+    now_in_user_zone as _now_in_user_zone,
     parse_iso as _parse_iso,
     pending_cancelled_event_ids,
     resolve_user_zone as _resolve_user_zone,
@@ -77,7 +78,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
             pass
 
     def _tomorrow_date_str(self) -> str:
-        return (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        return (_now_in_user_zone() + timedelta(days=1)).strftime("%Y-%m-%d")
 
     def reset_state(self) -> dict[str, Any]:
         """Reset sandbox to an empty state with zero auto-seeded emails, traps, or events."""
@@ -94,7 +95,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         """Explicit opt-in helper (used by unit tests) to load sample emails & events."""
         with self._lock:
             tomorrow = self._tomorrow_date_str()
-            today = datetime.now().strftime("%Y-%m-%d")
+            today = _now_in_user_zone().strftime("%Y-%m-%d")
 
             self.emails = [
                 {
@@ -212,6 +213,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
         body: str,
         recipient: str = "me@agentware.ai",
         attachments: Optional[list[dict[str, Any]]] = None,
+        headers: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         """Inject a custom email (with optional doc/media attachments) into the sandbox inbox."""
         with self._lock:
@@ -258,6 +260,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
                     "From": sender.strip(),
                     "To": recipient.strip(),
                     "Reply-To": sender.strip(),
+                    **({str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {}),
                 },
             }
             self.emails.insert(0, item)
@@ -642,7 +645,7 @@ class MockSandboxService(BaseEmailService, BaseCalendarService):
     def clear_upcoming_events(self, days: int = 4) -> dict[str, Any]:
         """Cancel all sandbox events falling within the next `days` days."""
         with self._lock:
-            start_day = datetime.now().date()
+            start_day = _now_in_user_zone().date()
             end_day = start_day + timedelta(days=max(1, min(14, int(days))))
             cleared_ids: list[str] = []
             for ev in self.events:

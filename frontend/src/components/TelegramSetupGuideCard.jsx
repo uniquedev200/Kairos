@@ -16,8 +16,8 @@ export default function TelegramSetupGuideCard({
   const [firstName, setFirstName] = useState(tg.first_name || s.telegram_first_name || "");
   const [lastName, setLastName] = useState(tg.last_name || s.telegram_last_name || "");
   const [botToken, setBotToken] = useState("");
-  const [enabled, setEnabled] = useState(
-    tg.enabled ?? s.telegram_enabled ?? true
+  const [enabled, setEnabled] = useState(() =>
+    tg.chat_id ? Boolean(tg.enabled ?? s.telegram_enabled ?? true) : true
   );
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
@@ -33,7 +33,10 @@ export default function TelegramSetupGuideCard({
     if (!lastName && (tg.last_name || s.telegram_last_name)) {
       setLastName(tg.last_name || s.telegram_last_name || "");
     }
-  }, [tg.chat_id, tg.first_name, tg.last_name, s.telegram_chat_id, s.telegram_first_name, s.telegram_last_name]);
+    if (tg.chat_id && typeof tg.enabled === "boolean") {
+      setEnabled(tg.enabled);
+    }
+  }, [tg.chat_id, tg.first_name, tg.last_name, tg.enabled, s.telegram_chat_id, s.telegram_first_name, s.telegram_last_name]);
 
   const botUsername = tg.bot_username || "kairos_email_bot";
   const tokenPresent = Boolean(tg.bot_token_present || s.telegram_bot_configured);
@@ -48,17 +51,30 @@ export default function TelegramSetupGuideCard({
     setStatusMsg("");
     setIsError(false);
     try {
+      const nextEnabled = !tg.chat_id ? true : enabled;
+      if (!tg.chat_id) setEnabled(true);
       const res = await api.setupTelegram({
         chat_id: chatId.trim(),
         first_name: firstName.trim(),
         last_name: lastName.trim(),
         ...(botToken.trim() ? { bot_token: botToken.trim() } : {}),
-        enabled,
-        verify: false,
+        enabled: nextEnabled,
+        verify: true,
       });
-      setStatusMsg(
-        `Saved your Telegram info! Open @${botUsername} and send /start whenever you're ready to receive alerts.`
-      );
+      const resolvedUser = res?.verify?.bot_username || res?.telegram?.bot_username || botUsername;
+      if (res?.verify?.ok) {
+        setStatusMsg(
+          `Connected! Sent verification ping & pending HITL cards to your Telegram via @${resolvedUser}.`
+        );
+      } else if (res?.verify?.needs_user_start) {
+        setStatusMsg(
+          `Saved & enabled! Open @${resolvedUser} in Telegram and send /start once so Kairos can deliver alerts.`
+        );
+      } else {
+        setStatusMsg(
+          `Saved Telegram info${res?.verify?.detail ? ` (${res.verify.detail})` : ""}.`
+        );
+      }
       if (onSaved) await onSaved(res);
     } catch (err) {
       setIsError(true);

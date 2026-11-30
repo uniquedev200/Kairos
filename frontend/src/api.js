@@ -140,4 +140,46 @@ export const api = {
   clearTraces: () => request("/api/telemetry/clear", { method: "POST" }),
   runTests: (suite) =>
     request("/api/tests/run", { method: "POST", body: JSON.stringify({ suite }) }),
+  runTestsStream: async (suite, onEvent) => {
+    const res = await fetch("/api/tests/run/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ suite }),
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        detail = err?.detail || detail;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(detail);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) return null;
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalEv = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const ev = JSON.parse(trimmed);
+        if (onEvent) onEvent(ev);
+        if (ev.type === "done") finalEv = ev;
+      }
+    }
+    if (buffer.trim()) {
+      const ev = JSON.parse(buffer.trim());
+      if (onEvent) onEvent(ev);
+      if (ev.type === "done") finalEv = ev;
+    }
+    return finalEv;
+  },
 };

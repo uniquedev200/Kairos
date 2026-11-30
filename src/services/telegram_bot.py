@@ -319,6 +319,30 @@ class TelegramBotService:
             msg_text, chat_id=prof["chat_id"], reply_markup=keyboard, non_blocking=non_blocking
         )
 
+    def flush_pending_hitl(
+        self,
+        mode: Optional[str] = None,
+        non_blocking: bool = True,
+    ) -> int:
+        """Push any unnotified pending_approval HITL items once Telegram becomes enabled & paired."""
+        if config._running_under_pytest():
+            return 0
+        prof = config.get_telegram_profile()
+        if not (prof["enabled"] and prof["configured"]):
+            return 0
+        resolved_mode = mode or config.get_agent_mode()
+        svc = get_active_service(resolved_mode)
+        pending = [
+            a
+            for a in list(getattr(svc, "hitl_queue", []) or [])
+            if isinstance(a, dict) and a.get("status") == "pending_approval"
+        ]
+        sent_count = 0
+        for rec in pending[:10]:
+            if self.notify_staged_action(rec, mode=resolved_mode, non_blocking=non_blocking):
+                sent_count += 1
+        return sent_count
+
     def send_agent_notification(
         self,
         title: str,
@@ -522,6 +546,8 @@ class TelegramBotService:
                 f"Or simply message me in natural language (e.g. 'Check my free slots tomorrow' or 'List unread emails').",
                 chat_id=chat_id,
             )
+            if pending_count > 0:
+                self.flush_pending_hitl(mode=mode, non_blocking=True)
             return "started"
 
         if text.startswith("/help"):

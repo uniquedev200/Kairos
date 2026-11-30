@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,11 @@ def resolve_user_zone() -> ZoneInfo:
     if "London" in tz_label:
         return ZoneInfo("Europe/London")
     return ZoneInfo("Asia/Kolkata")
+
+
+def now_in_user_zone() -> datetime:
+    """Return current clock datetime aligned to UTC and converted into the active user timezone (naive)."""
+    return datetime.now(timezone.utc).astimezone(resolve_user_zone()).replace(tzinfo=None)
 
 
 def resolve_user_tz_name() -> str:

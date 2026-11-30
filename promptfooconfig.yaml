@@ -2,7 +2,7 @@ description: "Agentware Inbox & Calendar Dispatcher Evaluation Suite"
 
 evaluateOptions:
   maxConcurrency: 1
-  delay: 2000
+  delay: 30000
 
 providers:
   - id: file://tests/promptfoo_provider.py

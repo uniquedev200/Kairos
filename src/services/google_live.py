@@ -25,6 +25,7 @@ from src.services.media_extractor import detect_email_urgency, extract_attachmen
 from src.services.calendar_policy import (
     evaluate_calendar_availability,
     find_pending_cancellation,
+    now_in_user_zone,
     parse_iso,
     pending_cancelled_event_ids,
     resolve_user_tz_name,
@@ -513,7 +514,7 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
                 return [ev for ev in events if str(ev.get("start_time", "")).startswith(date_str)]
             if self._events_cache is not None and (now_ts - self._events_ts) < 10.0:
                 return copy.deepcopy(self._events_cache)
-            events = self._fetch_calendar_window(datetime.now(), days=14)
+            events = self._fetch_calendar_window(now_in_user_zone(), days=14)
             self._events_cache = events
             self._events_ts = now_ts
             return copy.deepcopy(events)
@@ -529,7 +530,7 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
             try:
                 req_dt = parse_iso(start_time)
             except ValueError:
-                req_dt = datetime.now()
+                req_dt = now_in_user_zone()
             events = self._fetch_calendar_window(req_dt, days=15)
             return evaluate_calendar_availability(
                 events=events,
@@ -850,7 +851,7 @@ class GoogleWorkspaceLiveService(BaseEmailService, BaseCalendarService):
     def clear_upcoming_events(self, days: int = 4) -> dict[str, Any]:
         """Immediately remove/cancel all Google Calendar events in the next `days` days."""
         with self._lock:
-            now_dt = datetime.now()
+            now_dt = now_in_user_zone()
             events = self._fetch_calendar_window(now_dt, days=max(1, min(14, int(days))))
             deleted_ids: list[str] = []
             for ev in events:

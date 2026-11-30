@@ -578,6 +578,8 @@ def retrieve_email_context_with_meta(
 
             if is_tier2 and not _is_relevant_tier2_match(query_text, doc, cos_sim):
                 continue
+            if not screen_prompt_injection(doc.page_content or "", use_remote=False).is_safe:
+                continue
 
             key = (eid, doc.metadata.get("chunk_index"))
             if key not in seen_chunk_keys:

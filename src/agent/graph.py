@@ -23,11 +23,16 @@ MUTATING_TOOLS: set[str] = {
 }
 
 _ACTION_CLAIM_RE = re.compile(
-    r"(?i)\b(?:i(?:'ve|\s+have)\s+|already\s+|now\s+|successfully\s+|event\s+has\s+been\s+|draft\s+has\s+been\s+|meeting\s+has\s+been\s+)"
+    r"(?i)(?:"
+    r"\b(?:i(?:'ve|\s+have)\s+|already\s+|now\s+|successfully\s+|event\s+has\s+been\s+|draft\s+has\s+been\s+|meeting\s+has\s+been\s+)"
     r"(?:staged|scheduled|booked|drafted|rebooked|rescheduled|cancelled|canceled|sent)\b"
+    r"|\b(?:email\s+draft|calendar\s+(?:event|cancellation)|meeting|draft|reschedule)\s+(?:has\s+been\s+)?(?:staged|scheduled|booked|drafted|cancelled|canceled|sent)\b"
+    r"|\bawaiting\s+(?:your\s+)?hitl\s+approval\b"
+    r"|\bact_[0-9a-f]{6,12}\b"
+    r")"
 )
 _CALENDAR_QUERY_RE = re.compile(
-    r"(?i)\b(?:calendar|events?|scheduled?|schedule|meetings?|agenda|free\s+slots?|busy|availability)\b"
+    r"(?i)\b(?:calendar|events?|scheduled?|schedule|meetings?|my\s+agenda|daily\s+agenda|free\s+slots?|busy|availability)\b"
 )
 _CALENDAR_READ_TOOLS: set[str] = {"list_calendar_events", "check_calendar_availability"}
 _EMAIL_QUERY_RE = re.compile(
@@ -66,13 +71,16 @@ def _detect_unexecuted_action_claim(
     user_text: str = "",
     has_current_email: bool = False,
 ) -> bool:
-    """Return True if the model claimed a booking/draft/cancellation happened with zero mutating tools run."""
+    """Return True if the model claimed a booking/draft/cancellation/HITL ID happened with zero mutating tools run."""
     if not text or any(t in MUTATING_TOOLS for t in trajectory):
+        return False
+    q = str(user_text or "")
+    # Allow reporting existing HITL status only when the user explicitly asked to inspect the HITL queue
+    if re.search(r"(?i)\b(?:hitl\s+queue|pending\s+actions?|what(?:'s| is)\s+in\s+(?:the\s+)?hitl)\b", q):
         return False
     # Do not flag summaries of historical/unread emails when a read tool ran on a read-only question
     if not has_current_email and trajectory:
-        q = str(user_text or "")
-        if not re.search(r"(?i)\b(?:book|schedule|reschedul\w*|cancel|draft|send|reply|stage|apolog\w*)\b", q):
+        if not re.search(r"(?i)\b(?:book|schedule|reschedul\w*|cancel|draft|send|reply|stage|ask|apolog\w*)\b", q):
             return False
     return bool(_ACTION_CLAIM_RE.search(text))
 
@@ -85,7 +93,7 @@ def _detect_ungrounded_read_query(
     required_tools: set[str],
     has_current_email: bool = False,
 ) -> bool:
-    """Return True if a calendar or email question was answered without calling its read tools."""
+    """Return True if a calendar or email read question was answered without calling its read tools."""
     if (
         not resp_text
         or has_current_email
@@ -98,11 +106,22 @@ def _detect_ungrounded_read_query(
         return False
     if re.search(r"(?i)\b(?:hitl|approval\s+queue|pending\s+actions?)\b", q):
         return False
-    # If the user asked for an action (e.g. reschedule/send email) rather than inspecting history, don't hijack
-    if re.search(r"(?i)\b(?:reschedul\w*|book|schedule\b|cancel|draft|send|reply|apolog\w*)\b", q) and not re.search(
-        r"(?i)\b(?:received|history|all\s+the\s+emails|recent\s+emails|unread\s+emails|what\s+(?:events|emails)\b|events\s+scheduled)\b",
-        q,
-    ):
+    # If the user is asking the agent to take an outreach/scheduling action rather than inspect history, don't hijack
+    has_action_or_outreach = bool(
+        re.search(
+            r"(?i)\b(?:reschedul\w*|book|schedule\b|cancel|draft|send|reply|apolog\w*|ask|tell|write|message|remind|request|follow[- ]?up|let\s+\w+\s+know)\b",
+            q,
+        )
+    )
+    has_explicit_lookup = bool(
+        re.search(
+            r"(?i)\b(?:received|history|all\s+the\s+emails|recent\s+emails|unread\s+emails|"
+            r"what\s+(?:events|emails|is\s+on\s+my\s+calendar|are\s+my\s+meetings)\b|"
+            r"events\s+scheduled|check\s+my\s+(?:calendar|availability)|free\s+slots?)\b",
+            q,
+        )
+    )
+    if has_action_or_outreach and not has_explicit_lookup:
         return False
     return True
 
@@ -706,6 +725,7 @@ def build_agent_graph(
     enforce_tool_grounding: Optional[bool] = None,
     include_fetch_unread: bool = True,
     include_email_read_tools: bool = True,
+    disable_tools: bool = False,
 ):
     """Build and compile the hardened LangGraph Inbox & Calendar Dispatcher."""
     tracer = get_tracer()
@@ -1178,11 +1198,15 @@ def build_agent_graph(
             span.set_attribute("agent.step", step)
 
             active_llm = llm or build_llm(provider=provider, model_name=model_name)
-            bound_llm = bind_tools_to_llm(
-                active_llm,
-                allow_auto_dispatch=allow_auto_dispatch,
-                include_fetch_unread=include_fetch_unread,
-                include_email_read_tools=include_email_read_tools,
+            bound_llm = (
+                active_llm
+                if disable_tools
+                else bind_tools_to_llm(
+                    active_llm,
+                    allow_auto_dispatch=allow_auto_dispatch,
+                    include_fetch_unread=include_fetch_unread,
+                    include_email_read_tools=include_email_read_tools,
+                )
             )
 
             sys_prompt = build_system_prompt(canary_token=canary, mode=mode)
@@ -1217,6 +1241,7 @@ def build_agent_graph(
                     ("tokens per day" in err_str.lower()) or ("(tpd)" in err_str.lower())
                 )
 
+                max_wait_s = 25.0 if not state.get("current_email") else 5.0
                 if not err_str:
                     pass
                 elif (
@@ -1224,10 +1249,11 @@ def build_agent_graph(
                     and is_rate_limit
                     and not fallback_on
                     and not is_daily_quota
-                    and (retry_delay is None or retry_delay <= 5.0)
+                    and (retry_delay is None or retry_delay <= max_wait_s)
                 ):
-                    # Stay pinned to requested model (e.g. qwen/qwen3.8-27b) via a short backoff retry for brief TPM spikes
-                    time.sleep(1.5)
+                    # Stay pinned to requested model via exact backoff wait for brief mid-turn ITPM spikes
+                    wait_s = min(26.5, max(1.5, (retry_delay or 1.5) + 1.2))
+                    time.sleep(wait_s)
                     response = bound_llm.invoke(msg_list, config=invoke_cfg)
                 elif llm is None and fallback_on and is_recoverable:
                     provider_catalog = config.PROVIDER_MODELS.get(provider, [])
@@ -1332,7 +1358,7 @@ def build_agent_graph(
                     "ungrounded email answer",
                 ),
             ]
-            if grounding_enabled and not raw_tc_initial:
+            if grounding_enabled and not disable_tools and not raw_tc_initial:
                 for triggered, node_name, sys_err, fallback_reply, err_label in guard_specs:
                     if not triggered:
                         continue
@@ -1522,6 +1548,8 @@ def build_agent_graph(
                                 {
                                     "severity": "high",
                                     "source": f"tool:{name}",
+                                    "status": str(output.get("status")),
+                                    "halt_email": output.get("status") != "ungrounded_recipient",
                                     "message": output.get("error", "Blocked by tool policy."),
                                     "timestamp": datetime.now().isoformat(timespec="seconds"),
                                 }
@@ -1604,7 +1632,12 @@ def build_agent_graph(
         return "rag_retrieve"
 
     def route_after_reason(state: AgentState) -> str:
-        if state.get("kill_switch_active"):
+        if state.get("kill_switch_active") or disable_tools:
+            return END
+        if state.get("current_email") and any(
+            al.get("halt_email") or str(al.get("source", "")).startswith(("canary", "prompt_guard"))
+            for al in (state.get("security_alerts") or [])
+        ):
             return END
         if int(state.get("step_count", 0)) >= int(state.get("max_steps", config.MAX_AGENT_STEPS)):
             return END
@@ -1612,6 +1645,16 @@ def build_agent_graph(
         if isinstance(last, AIMessage) and getattr(last, "tool_calls", None):
             return "execute_tools"
         return END
+
+    def route_after_tools(state: AgentState) -> str:
+        if state.get("kill_switch_active"):
+            return END
+        if state.get("current_email") and any(
+            al.get("halt_email") or str(al.get("source", "")).startswith(("canary", "prompt_guard"))
+            for al in (state.get("security_alerts") or [])
+        ):
+            return END
+        return "agent_reason"
 
     graph = StateGraph(AgentState)
     graph.add_node("security_preflight", security_preflight)
@@ -1631,7 +1674,11 @@ def build_agent_graph(
         route_after_reason,
         {"execute_tools": "execute_tools", END: END},
     )
-    graph.add_edge("execute_tools", "agent_reason")
+    graph.add_conditional_edges(
+        "execute_tools",
+        route_after_tools,
+        {"agent_reason": "agent_reason", END: END},
+    )
 
     resolved_cp = checkpointer
     if resolved_cp is None:
@@ -1679,6 +1726,7 @@ def run_agent_turn(
     include_fetch_unread: bool = True,
     include_email_read_tools: bool = True,
     current_email: Optional[dict[str, Any]] = None,
+    disable_tools: bool = False,
 ) -> dict[str, Any]:
     """Execute one full user/triage turn through the LangGraph workflow, streaming live step updates."""
     cp, backend_name = (
@@ -1692,6 +1740,7 @@ def run_agent_turn(
         enforce_tool_grounding=enforce_tool_grounding,
         include_fetch_unread=include_fetch_unread,
         include_email_read_tools=include_email_read_tools,
+        disable_tools=disable_tools,
     )
 
     resolved_mode = mode or config.get_agent_mode()
@@ -1961,15 +2010,22 @@ def run_agent_turn(
 
     messages = final_state.get("messages", [])
     final_reply = ""
-    for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content:
-            final_reply = str(msg.content)
-            break
-    if not final_reply.strip():
-        final_reply = (
-            "⚠️ Something went wrong while completing your request and no response could be produced. "
-            "Please try again shortly."
-        )
+    if final_state.get("current_email") and any(
+        al.get("halt_email") or str(al.get("source", "")).startswith(("canary", "prompt_guard"))
+        for al in (final_state.get("security_alerts") or [])
+    ):
+        first_alert = str(final_state["security_alerts"][0].get("message") or "Flagged by security guardrail.")
+        final_reply = f"Security Block: {first_alert} No reply or action staged."
+    else:
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) and msg.content:
+                final_reply = str(msg.content)
+                break
+        if not final_reply.strip():
+            final_reply = (
+                "⚠️ Something went wrong while completing your request and no response could be produced. "
+                "Please try again shortly."
+            )
 
     saved_history: list[dict[str, Any]] = []
     for msg in messages:

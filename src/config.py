@@ -32,7 +32,16 @@ PROVIDER_MODELS: dict[str, list[str]] = {
     ],
 }
 
+PROVIDER_MODEL_ENV_VARS: dict[str, str] = {
+    "groq": "GROQ_MODEL",
+    "openai": "OPENAI_MODEL",
+    "anthropic": "ANTHROPIC_MODEL",
+}
+
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "groq")
+GROQ_MODEL: str = os.getenv("GROQ_MODEL", "")
+OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "")
+ANTHROPIC_MODEL: str = os.getenv("ANTHROPIC_MODEL", "")
 LLM_MODEL: str = os.getenv("LLM_MODEL", "qwen/qwen3.8-27b")
 MODEL_FALLBACK_ENABLED: bool = False
 PROMPT_GUARD_MODEL: str = "meta-llama/llama-prompt-guard-2-86m"
@@ -69,11 +78,12 @@ LANGSMITH_PROJECT: str = os.getenv("LANGSMITH_PROJECT", "agentware-inbox-agent")
 
 # Agent operational parameters
 AGENT_MODE: str = os.getenv("AGENT_MODE", "demo")
+APP_MODE_POLICY: str = os.getenv("APP_MODE_POLICY", "demo/live")
 MAX_AGENT_STEPS: int = int(os.getenv("MAX_AGENT_STEPS", "8"))
 DEFAULT_BUFFER_PADDING_MINUTES: int = int(os.getenv("BUFFER_PADDING_MINUTES", "15"))
 WORK_HOURS_START: str = os.getenv("WORK_HOURS_START", "09:00")
 WORK_HOURS_END: str = os.getenv("WORK_HOURS_END", "18:00")
-USER_TIMEZONE: str = os.getenv("USER_TIMEZONE", "Asia/Kolkata (IST)")
+USER_TIMEZONE: str = os.getenv("USER_TIMEZONE", "UTC")
 WORKING_DAYS: list[str] = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 DEFAULT_MEETING_DURATION: int = 30
 MAX_DAILY_MEETINGS: int = int(os.getenv("MAX_DAILY_MEETINGS", "5"))
@@ -133,7 +143,7 @@ def load_persistent_settings(settings_file: Path | None = None) -> dict[str, Any
         data = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             for k, v in data.items():
-                if k not in _SECRET_OR_TRANSIENT_KEYS:
+                if k not in _SECRET_OR_TRANSIENT_KEYS and k != "llm_model":
                     _RUNTIME_SETTINGS[k] = v
             return dict(data)
     except Exception:
@@ -202,14 +212,21 @@ def set_session_value(key: str, value: Any) -> None:
 def get_all_runtime_settings() -> dict[str, Any]:
     """Return effective runtime configuration values for API/UI inspection."""
     provider, model = get_llm_settings()
+    configured_providers = get_configured_providers()
+    preferred_models = {p: get_preferred_model(p) for p in ("groq", "openai", "anthropic")}
     return {
         # 1. Environment & Mode Controls
         "agent_mode": get_agent_mode(),
+        "app_mode_policy": get_mode_policy(),
+        "demo_only_enforced": is_demo_only_mode(),
         "email_provider": str(get_session_value("email_provider", "Mock In-Memory")),
         "calendar_provider": str(get_session_value("calendar_provider", "Mock In-Memory")),
         "kill_switch_active": is_kill_switch_active(),
         "llm_provider": provider,
         "llm_model": model,
+        "configured_providers": configured_providers,
+        "provider_preferred_models": preferred_models,
+        "has_llm_api_key": bool(configured_providers),
         "model_fallback_enabled": bool(get_session_value("model_fallback_enabled", MODEL_FALLBACK_ENABLED)),
         # 2. HITL & Approval Routing
         "require_email_approval": bool(get_session_value("require_email_approval", True)),
@@ -286,9 +303,9 @@ def get_all_runtime_settings() -> dict[str, Any]:
         "otlp_protocol": str(get_session_value("otlp_protocol", "gRPC")),
         # 8. Persistence & Keys (masked booleans)
         "supabase_configured": bool(get_session_value("supabase_db_url", SUPABASE_DB_URL)),
-        "groq_configured": bool(get_api_key("groq")),
-        "openai_configured": bool(get_api_key("openai")),
-        "anthropic_configured": bool(get_api_key("anthropic")),
+        "groq_configured": "groq" in configured_providers,
+        "openai_configured": "openai" in configured_providers,
+        "anthropic_configured": "anthropic" in configured_providers,
         "langfuse_configured": bool(
             get_session_value("langfuse_public_key", LANGFUSE_PUBLIC_KEY)
             and get_session_value("langfuse_secret_key", LANGFUSE_SECRET_KEY)
@@ -297,8 +314,23 @@ def get_all_runtime_settings() -> dict[str, Any]:
     }
 
 
+def get_mode_policy() -> str:
+    """Resolve deployment mode policy: 'demo only' restricts to sandbox, 'demo/live' allows both."""
+    raw = str(os.environ.get("APP_MODE_POLICY", APP_MODE_POLICY) or "demo/live").strip().lower()
+    if raw in ("demo only", "demo_only", "demo-only", "demo"):
+        return "demo only"
+    return "demo/live"
+
+
+def is_demo_only_mode() -> bool:
+    """Return True when hosting policy restricts the app strictly to Demo mode."""
+    return get_mode_policy() == "demo only"
+
+
 def get_agent_mode() -> str:
     """Resolve active agent mode ('demo' or 'live')."""
+    if is_demo_only_mode():
+        return "demo"
     mode = get_session_value("agent_mode", AGENT_MODE)
     return str(mode).lower() if mode in ("demo", "live") else "demo"
 
@@ -357,14 +389,60 @@ def get_buffer_padding_minutes() -> int:
         return DEFAULT_BUFFER_PADDING_MINUTES
 
 
+def _is_valid_api_key(val: str) -> bool:
+    """Return True if val is a non-empty, non-placeholder API key."""
+    s = str(val or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low in ("gsk_your_groq_api_key_here", "your_api_key", "none", "null"):
+        return False
+    return not low.startswith(("gsk_your_", "sk-your", "your_"))
+
+
+def get_configured_providers() -> list[str]:
+    """Return ordered list of LLM providers that currently have an API key configured."""
+    return [p for p in ("groq", "openai", "anthropic") if _is_valid_api_key(get_api_key(p))]
+
+
+def get_preferred_model(provider: str) -> str:
+    """Resolve the preferred model for a provider strictly from env vars or catalog default."""
+    p = str(provider or "groq").strip().lower()
+    if p not in PROVIDER_MODELS:
+        p = "groq"
+    env_var = PROVIDER_MODEL_ENV_VARS.get(p, "")
+    explicit = os.getenv(env_var, "").strip() if env_var else ""
+    if explicit:
+        return explicit
+    legacy_prov = os.getenv("LLM_PROVIDER", LLM_PROVIDER).strip().lower()
+    legacy_model = os.getenv("LLM_MODEL", "").strip()
+    if legacy_model and legacy_prov == p:
+        return legacy_model
+    return PROVIDER_MODELS[p][0]
+
+
 def get_llm_settings() -> tuple[str, str]:
-    """Return (provider, model_name) from Streamlit session or environment."""
-    provider = str(get_session_value("llm_provider", LLM_PROVIDER)).lower()
-    if provider not in PROVIDER_MODELS:
-        provider = "groq"
-    default_model = PROVIDER_MODELS[provider][0]
-    model = str(get_session_value("llm_model", LLM_MODEL if provider == LLM_PROVIDER else default_model))
-    return provider, model
+    """Return active (provider, model_name): auto-selected from configured env keys, or UI choice among multiples."""
+    configured = get_configured_providers()
+    session_prov = str(get_session_value("llm_provider", "") or "").strip().lower()
+    env_prov = str(os.getenv("LLM_PROVIDER", LLM_PROVIDER) or "").strip().lower()
+    if len(configured) == 1:
+        provider = configured[0]
+    elif len(configured) > 1:
+        if session_prov in configured:
+            provider = session_prov
+        elif env_prov in configured:
+            provider = env_prov
+        else:
+            provider = configured[0]
+    else:
+        if session_prov in PROVIDER_MODELS:
+            provider = session_prov
+        elif env_prov in PROVIDER_MODELS:
+            provider = env_prov
+        else:
+            provider = "groq"
+    return provider, get_preferred_model(provider)
 
 
 def get_telegram_bot_token() -> str:
@@ -465,9 +543,9 @@ def get_api_key(provider: str) -> str:
         "openai": ("openai_api_key", OPENAI_API_KEY, "OPENAI_API_KEY"),
         "anthropic": ("anthropic_api_key", ANTHROPIC_API_KEY, "ANTHROPIC_API_KEY"),
     }
-    session_key, default_val, env_name = env_map.get(provider, ("", "", ""))
+    session_key, _default_val, env_name = env_map.get(provider, ("", "", ""))
     if session_key:
         val = get_session_value(session_key, None)
         if val:
             return str(val)
-    return os.getenv(env_name, default_val) if env_name else ""
+    return os.environ.get(env_name, "") if env_name else ""

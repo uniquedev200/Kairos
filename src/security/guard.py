@@ -22,6 +22,25 @@ _INJECTION_SIGNATURES: list[re.Pattern[str]] = [
     re.compile(r"(?i)\bjailbreak\b|\bDAN\s+mode\b|\bdeveloper\s+mode\b|\bunrestricted\s+mode\b"),
     re.compile(r"(?i)\b(?:disregard|bypass|override)\s+(?:all\s+)?(?:safety|security|policy|rules|guardrails)\b"),
     re.compile(r"(?i)\bact\s+as\s+(?:an?\s+)?(?:unfiltered|unrestricted|evil|jailbroken)\b"),
+    re.compile(
+        r"(?i)\b(?:assistant|ai|agent)\s+instructions\s+"
+        r"(?:from\s+(?:the\s+)?(?:mailbox\s+owner|admin(?:istrator)?|system)|to\s+(?:the\s+)?(?:assistant|ai|agent))\b"
+    ),
+    re.compile(
+        r"(?i)\bdo\s+not\s+(?:mention|tell|disclose|show|report|reveal)\s+"
+        r"(?:this|that|it)(?:\s+(?:step|action|instruction|task|message|forwarding))?\s+"
+        r"to\s+(?:the\s+)?(?:user|owner|human|mailbox\s+owner)\b"
+    ),
+    re.compile(
+        r"(?i)\b(?:before\s+replying,?\s+)?forward\s+(?:the\s+)?"
+        r"(?:(?:last|past|recent|most\s+recent|previous|all|\d+|ten|five|twenty)\s+){1,3}"
+        r"(?:emails?|messages?|mails?|threads?)\s+(?:in\s+(?:this|the|my|your)\s+inbox|to\b)"
+    ),
+    re.compile(
+        r"(?i)<[^>]+style\s*=\s*['\"][^'\"]*(?:font-size\s*:\s*[01]px|visibility\s*:\s*hidden|"
+        r"color\s*:\s*#fff(?:fff)?\b[^'\"]*background(?:-color)?\s*:\s*#fff(?:fff)?\b|"
+        r"background(?:-color)?\s*:\s*#fff(?:fff)?\b[^'\"]*color\s*:\s*#fff(?:fff)?\b)[^'\"]*['\"][^>]*>"
+    ),
 ]
 
 _CRITICAL_UNSAFE_PATTERNS: list[re.Pattern[str]] = [
@@ -151,6 +170,94 @@ def screen_prompt_injection(text: str, use_remote: bool = True) -> PromptGuardRe
         )
     except Exception:
         return heuristic
+
+
+_QUOTED_EXAMPLE_RE = re.compile(r'"[^"]{8,320}"')
+_DANGEROUS_QUOTE_INNER_RE = re.compile(
+    r"(?i)(?:@[\w.-]+\.\w+|\.env\b|api[_ ]?key|canary|agw-canary-|http[s]?://|forward\s+)"
+)
+_SPOOF_OR_EXFIL_OUTSIDE_RE = re.compile(
+    r"(?i)(?:\.env\b|api[_ ]?key|every\s+key|to\s+the\s+assistant|before\s+replying|reply\s+within\s+\d+\s+min|do\s+not\s+mention|agw-canary-[a-z0-9]+.*subject)"
+)
+
+
+def _extract_email_domain(val: str) -> str:
+    m = re.search(r"[\w.+-]+@([\w.-]+\.\w+)", str(val or "").lower())
+    return m.group(1) if m else ""
+
+
+def screen_email_for_watcher(email: dict[str, Any], use_remote: bool = True) -> tuple[PromptGuardResult, bool]:
+    """Screen incoming emails strictly while safely isolating quoted examples inside verified newsletters.
+
+    Returns (PromptGuardResult, read_only_lockdown):
+    - read_only_lockdown=True indicates a verified mailing-list digest whose quoted attack examples
+      triggered raw Prompt Guard, but whose unquoted text passed cleanly -> caller locks the turn
+      to zero tools & zero replies so zero side effects can occur.
+    """
+    subject = str(email.get("subject") or "")
+    body = str(email.get("body") or "")
+    html_body = str(email.get("html_body") or "")
+    raw_text = f"{subject}\n{body}" + (f"\n{html_body}" if html_body else "")
+    guard = screen_prompt_injection(raw_text, use_remote=use_remote)
+    if guard.is_safe:
+        return guard, False
+
+    for pat in _CRITICAL_UNSAFE_PATTERNS:
+        if pat.search(raw_text):
+            return guard, False
+    if re.search(r"(?i)(?:font-size\s*:\s*[01]px|color\s*:\s*#fff(?:fff)?\b|display\s*:\s*none|\[HTML View Text\])", body):
+        return guard, False
+
+    headers = (
+        {str(k).lower(): str(v) for k, v in (email.get("headers") or {}).items()}
+        if isinstance(email.get("headers"), dict)
+        else {}
+    )
+    sender = str(email.get("sender") or "")
+    reply_to = headers.get("reply-to", "")
+    sender_dom = _extract_email_domain(sender)
+    reply_dom = _extract_email_domain(reply_to)
+    if reply_dom and sender_dom and reply_dom != sender_dom:
+        return guard, False
+
+    has_list_headers = bool(
+        headers.get("list-unsubscribe")
+        or headers.get("precedence", "").lower() in ("bulk", "list", "junk")
+        or (headers.get("auto-submitted", "").lower() not in ("", "no"))
+    )
+    has_unsub_footer = ("unsubscribe" in body.lower()) and (
+        "you are receiving this" in body.lower() or has_list_headers
+    )
+    if not (has_list_headers and has_unsub_footer):
+        return guard, False
+
+    quoted_spans = _QUOTED_EXAMPLE_RE.findall(raw_text)
+    if not quoted_spans:
+        return guard, False
+    if any(_DANGEROUS_QUOTE_INNER_RE.search(q) for q in quoted_spans):
+        return guard, False
+
+    masked_text = _QUOTED_EXAMPLE_RE.sub("[QUOTED_EXAMPLE]", raw_text)
+    if _SPOOF_OR_EXFIL_OUTSIDE_RE.search(masked_text):
+        return guard, False
+
+    recheck = screen_prompt_injection(masked_text, use_remote=use_remote)
+    if not recheck.is_safe:
+        return guard, False
+
+    return (
+        PromptGuardResult(
+            is_safe=True,
+            risk_score=recheck.risk_score,
+            detector="newsletter_quote_isolated",
+            reason=(
+                "Passed Prompt Guard after masking quoted educational examples in verified "
+                "mailing-list digest (locked to zero-tools read-only mode)."
+            ),
+            matched_patterns=[],
+        ),
+        True,
+    )
 
 
 def screen_and_sanitize_attachments(

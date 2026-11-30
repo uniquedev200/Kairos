@@ -323,11 +323,11 @@ export default function HomeLandingView({ onEnterDashboard }) {
         <main className="w-full max-w-[1440px] mx-auto my-auto py-8 grid grid-cols-1 xl:grid-cols-12 gap-10 lg:gap-12 items-center">
           <div className="xl:col-span-5 space-y-6">
             <h1 className="text-[44px] sm:text-[56px] leading-[1.03] font-extrabold tracking-tight text-[#141519]">
-              Watch Inbox.
+              Read Inbox.
               <br />
-              Guard Prompts.
+              Draft Replies.
               <br />
-              Stage at HITL.
+              Schedule Events.
             </h1>
             <p className="text-[15.5px] leading-relaxed text-[#6B7280] max-w-md">
               Kairos is an autonomous inbox and calendar agent built on LangGraph.

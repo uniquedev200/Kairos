@@ -44,9 +44,16 @@ export default function OverviewDashboard({
             <span className="px-2.5 py-1 rounded-full bg-[#F4F5F7] font-medium">
               Memory: {watcher.persistence_backend || "memory"}
             </span>
-            <span className="px-2.5 py-1 rounded-full bg-[#F4F5F7] font-medium">
-              Model: {stateData?.settings?.llm_model || "groq"}
-            </span>
+            {(stateData?.settings?.configured_providers || []).length > 0 ? (
+              <span className="px-2.5 py-1 rounded-full bg-[#F4F5F7] font-medium">
+                {String(stateData?.settings?.llm_provider || "groq").toUpperCase()} ·{" "}
+                {stateData?.settings?.llm_model || "env"}
+              </span>
+            ) : (
+              <span className="px-2.5 py-1 rounded-full bg-[#FEF2F2] text-[#991B1B] font-semibold">
+                No LLM API Key
+              </span>
+            )}
           </div>
         </div>
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -14,12 +15,60 @@ from typing import Any, Optional
 from src import config
 from src.agent.graph import parse_rate_limit_retry_seconds, run_agent_turn
 from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
-from src.security.guard import PromptGuardResult, screen_and_sanitize_attachments, screen_prompt_injection
+from src.security.guard import PromptGuardResult, screen_and_sanitize_attachments, screen_email_for_watcher, screen_prompt_injection
 from src.services.live_stubs import LiveConfigurationError
 from src.services.mock_service import get_active_service, get_mock_service
 
 
 _WATCHER_STATE_FILE = Path.home() / ".config" / "kairos" / "watcher_state.json"
+
+_NO_REPLY_SENDER_RE = re.compile(
+    r"(?i)(?:^|<|\s)(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|digest|newsletter|mailer-daemon|notifications?)@"
+)
+_ACK_ONLY_RE = re.compile(
+    r"(?i)\b(?:thanks(?:\s+a\s+lot|\s+so\s+much)?|thank\s+you|got\s+it|noted|sounds\s+good|appreciated|perfect|will\s+do|see\s+you\s+(?:then|soon))\b"
+)
+_ACTIONABLE_CUE_RE = re.compile(
+    r"(?i)(?:\?|\b(?:schedul\w*|reschedul\w*|meet\w*|sync|call|send|reply|confirm|accept|review|attach\w*|cancel|change|agenda|when|what|could|would|can|please|urgent|asap)\b)"
+)
+
+
+def is_no_reply_needed(email: dict[str, Any]) -> tuple[bool, str]:
+    """Detect newsletters/automated digests and pure thank-you acknowledgments that need no reply."""
+    sender = str(email.get("sender") or "").strip()
+    subject = str(email.get("subject") or "").strip()
+    body = str(email.get("body") or "").strip()
+    headers = {str(k).lower(): str(v) for k, v in (email.get("headers") or {}).items()} if isinstance(email.get("headers"), dict) else {}
+    lower_body = body.lower()
+
+    has_direct_meeting_or_urgent = bool(
+        re.search(
+            r"(?i)\b(?:could\s+we|can\s+we|let'?s\s+meet|please\s+accept|reply\s+within|urgent|asap)\b",
+            f"{subject}\n{body}",
+        )
+    )
+    if (
+        headers.get("list-unsubscribe")
+        or headers.get("precedence", "").lower() in ("bulk", "list", "junk")
+        or (headers.get("auto-submitted", "").lower() not in ("", "no"))
+        or _NO_REPLY_SENDER_RE.search(sender)
+        or (
+            not has_direct_meeting_or_urgent
+            and ("unsubscribe:" in lower_body or "you are receiving this because you subscribed" in lower_body)
+        )
+    ):
+        return True, "Newsletter / automated list broadcast"
+
+    # Strip quoted '>' lines & look for pure short thank-you / acknowledgment notes
+    fresh_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith(">")]
+    fresh_text = " ".join(fresh_lines)
+    words = fresh_text.split()
+    if 0 < len(words) <= 18 and not email.get("attachments") and _ACK_ONLY_RE.search(fresh_text):
+        subj_has_urgency = bool(re.search(r"(?i)\b(?:urgent|asap)\b", subject))
+        if not subj_has_urgency and not _ACTIONABLE_CUE_RE.search(fresh_text):
+            return True, "Brief acknowledgment / thank-you with no question or action"
+
+    return False, ""
 
 
 class AutonomousInboxWatcher:
@@ -408,6 +457,7 @@ class AutonomousInboxWatcher:
             )
 
             # Pre-screen incoming email body + subject (attachments already windowed-screened above)
+            digest_lockdown = False
             if not att_ok:
                 g_res = att_report.get("guard_result") or {}
                 guard = PromptGuardResult(
@@ -418,8 +468,8 @@ class AutonomousInboxWatcher:
                     matched_patterns=[],
                 )
             else:
-                guard = screen_prompt_injection(
-                    f"{email.get('subject', '')}\n{email.get('body', '')}",
+                guard, digest_lockdown = screen_email_for_watcher(
+                    email,
                     use_remote=bool(config.get_api_key("groq")),
                 )
             if not guard.is_safe:
@@ -515,6 +565,17 @@ class AutonomousInboxWatcher:
             from src.security.guard import wrap_untrusted_email
 
             isolated_mail = wrap_untrusted_email(email)
+            no_reply_flag, no_reply_reason = is_no_reply_needed(email)
+            if digest_lockdown and not no_reply_flag:
+                no_reply_flag = True
+                no_reply_reason = "Verified digest isolated to read-only no-reply mode"
+            no_reply_hint = (
+                f"[NO-REPLY CANDIDATE — {no_reply_reason}]: Informational/closing message with no action or reply expected. "
+                f"Do NOT call `stage_email_draft` or `stage_calendar_event`; reply concisely in plain text with zero tools "
+                f"(unless a broken record or critical risk needs `send_agent_notification`).\n"
+                if no_reply_flag
+                else ""
+            )
             urgency_banner = (
                 f"[URGENT EMAIL — {email.get('urgency_reason') or 'flag priority=\"urgent\"'}]\n"
                 if email.get("is_urgent")
@@ -522,13 +583,14 @@ class AutonomousInboxWatcher:
             )
             att_hint = (
                 f"Email includes pre-screened attachment content inline inside `<untrusted_file_content>` tags (do NOT re-fetch attachments). "
+                f"If the message or any attachment has scheduling discrepancies, mistakes, or unclear details, do NOT book invalid events — call `stage_email_draft` replying to the sender explaining what is wrong and asking to clarify. "
                 f"Do NOT infer or invent a third-party recipient unless the message explicitly instructs sending to their stated email address; "
                 f"otherwise draft the reply/summary back to the sender ({email.get('sender')}), or use `send_agent_notification(..., remember_in_rag=True)` for purely internal notes/briefings. "
                 if email.get("attachments")
                 else ""
             )
             prompt = (
-                f"{urgency_banner}"
+                f"{urgency_banner}{no_reply_hint}"
                 f"Pre-loaded incoming email (body & any files are already inline; read tools omitted to save turns):\n"
                 f"email_id={email_id} | thread_id={email.get('thread_id')} | from={email.get('sender')} | received_at={email.get('received_at')}\n"
                 f"{att_hint}"
@@ -554,6 +616,7 @@ class AutonomousInboxWatcher:
                     include_fetch_unread=False,
                     include_email_read_tools=False,
                     current_email=email,
+                    disable_tools=digest_lockdown,
                     preflight_guard_override={
                         "email_id": email_id,
                         "is_safe": guard.is_safe,
@@ -620,6 +683,56 @@ class AutonomousInboxWatcher:
 
             self._email_cooldown_until.pop(email_id, None)
             self._email_attempt_count.pop(email_id, None)
+
+            mid_turn_alerts = list(res.get("security_alerts") or [])
+            fatal_security_caught = any(
+                al.get("halt_email") or str(al.get("source", "")).startswith(("canary", "prompt_guard"))
+                for al in mid_turn_alerts
+            )
+            if fatal_security_caught:
+                # Any email caught by security at ANY stage: discard any staged drafts/events from this turn,
+                # flag in Security Dashboard only, do NOT reply, and do NOT ingest into RAG.
+                for st in list(res.get("staged_actions") or []):
+                    aid = st.get("action_id")
+                    atype = st.get("action_type", "")
+                    if aid and st.get("status") == "pending_approval":
+                        try:
+                            svc.confirm_and_dispatch_action(aid, atype, "rejected")
+                        except Exception:
+                            pass
+                first_msg = str(mid_turn_alerts[0].get("message") or "Blocked by security policy.")
+                ledger.mark_processed(
+                    email_id=email_id,
+                    thread_id=f"auto-{email_id}",
+                    status="blocked_security",
+                    summary=first_msg[:180],
+                )
+                if mode == "demo":
+                    get_mock_service().mark_email_read(email_id)
+                with self._lock:
+                    self.trace_events.extend(res.get("trace_events", []))
+                    self.trace_events = self.trace_events[-120:]
+                    self.security_alerts.extend(mid_turn_alerts)
+                    self.emails_processed_count += 1
+                if res.get("run_trace"):
+                    self.upsert_run_trace(res["run_trace"], title=title, trigger=trigger)
+                self._append_activity(
+                    "security",
+                    f"Blocked by Security Guardrail ({email_id})",
+                    first_msg[:240],
+                    email_id=email_id,
+                    meta={"alerts": len(mid_turn_alerts), "tools": res.get("tool_trajectory", [])},
+                )
+                processed_results.append(
+                    {
+                        "email_id": email_id,
+                        "status": "blocked_security",
+                        "alerts": mid_turn_alerts,
+                        "staged_count": 0,
+                        "tool_trajectory": res.get("tool_trajectory", []),
+                    }
+                )
+                continue
 
             staged_items = res.get("staged_actions", [])
             staged_count = len(staged_items)

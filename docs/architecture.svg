@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="Kairos Inbox and Calendar Agent Architecture Diagram">
+  <defs>
+    <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.08" />
+    </filter>
+    <marker id="arrowDark" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#141519" />
+    </marker>
+    <marker id="arrowRed" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#DC2626" />
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#2563EB" />
+    </marker>
+  </defs>
+
+  <rect width="980" height="540" rx="22" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="2" />
+
+  <!-- Top Header Strip -->
+  <rect x="24" y="20" width="932" height="54" rx="16" fill="#141519" filter="url(#cardShadow)" />
+  <circle cx="52" cy="47" r="14" fill="#ECFDF5" stroke="#4ADE80" stroke-width="2" />
+  <path d="M44 55 C42 46, 46 39, 52 39 C58 39, 62 46, 60 55 Z" fill="#22C55E" />
+  <circle cx="49" cy="46" r="1.8" fill="#141519" />
+  <circle cx="55" cy="46" r="1.8" fill="#141519" />
+  <text x="78" y="45" font-family="Inter, Segoe UI, sans-serif" font-size="16" font-weight="800" fill="#FFFFFF">Kairos · Zero-Trust Inbox &amp; Calendar Pipeline</text>
+  <text x="78" y="61" font-family="Inter, Segoe UI, sans-serif" font-size="11" fill="#94A3B8">UTC-Aligned Scheduling · Dual-Mode (Demo Sandbox / Live Gmail + Calendar OAuth) · HITL Gated</text>
+
+  <!-- Row 1: Ingestion & Security Pre-Flight -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="96" width="210" height="122" rx="16" fill="#FFFFFF" stroke="#141519" stroke-width="2" />
+    <rect x="42" y="108" width="94" height="20" rx="10" fill="#EEF2FF" />
+    <text x="89" y="121" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" font-weight="700" fill="#3730A3">1. INGESTION</text>
+    <text x="42" y="148" font-family="Inter, sans-serif" font-size="13" font-weight="800" fill="#141519">Mail &amp; Attachments</text>
+    <text x="42" y="167" font-family="Inter, sans-serif" font-size="11" fill="#475569">• Gmail API / Sandbox</text>
+    <text x="42" y="183" font-family="Inter, sans-serif" font-size="11" fill="#475569">• PDF / DOCX / ICS / Images</text>
+    <text x="42" y="199" font-family="Inter, sans-serif" font-size="11" fill="#475569">• Idempotency Ledger</text>
+  </g>
+
+  <line x1="238" y1="157" x2="274" y2="157" stroke="#141519" stroke-width="2.2" marker-end="url(#arrowDark)" />
+
+  <g filter="url(#cardShadow)">
+    <rect x="282" y="96" width="228" height="122" rx="16" fill="#FFFBEB" stroke="#D97706" stroke-width="2" />
+    <rect x="296" y="108" width="120" height="20" rx="10" fill="#FEF3C7" />
+    <text x="356" y="121" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" font-weight="700" fill="#92400E">2. PRE-FLIGHT GUARD</text>
+    <text x="296" y="148" font-family="Inter, sans-serif" font-size="13" font-weight="800" fill="#141519">Zero-Trust Screening</text>
+    <text x="296" y="167" font-family="Inter, sans-serif" font-size="11" fill="#78350F">• Llama Prompt Guard 2 (86M)</text>
+    <text x="296" y="183" font-family="Inter, sans-serif" font-size="11" fill="#78350F">• CSS / Stealth Heuristics</text>
+    <text x="296" y="199" font-family="Inter, sans-serif" font-size="11" fill="#78350F">• Quote-Isolated Newsletter Safe</text>
+  </g>
+
+  <!-- Arrow from Pre-flight to Security Halts -->
+  <line x1="396" y1="218" x2="396" y2="256" stroke="#DC2626" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrowRed)" />
+
+  <g filter="url(#cardShadow)">
+    <rect x="282" y="264" width="228" height="90" rx="16" fill="#FEF2F2" stroke="#DC2626" stroke-width="2" />
+    <text x="296" y="288" font-family="Inter, sans-serif" font-size="12.5" font-weight="800" fill="#991B1B">Security Alert &amp; Halt</text>
+    <text x="296" y="307" font-family="Inter, sans-serif" font-size="10.5" fill="#7F1D1D">• Flags Security Dashboard</text>
+    <text x="296" y="323" font-family="Inter, sans-serif" font-size="10.5" fill="#7F1D1D">• Rejects drafts · 0 replies sent</text>
+    <text x="296" y="339" font-family="Inter, sans-serif" font-size="10.5" fill="#7F1D1D">• Emergency Kill-Switch Guard</text>
+  </g>
+
+  <line x1="510" y1="157" x2="546" y2="157" stroke="#141519" stroke-width="2.2" marker-end="url(#arrowDark)" />
+
+  <!-- Box 3: Two-Tier RAG + LangGraph Reasoning -->
+  <g filter="url(#cardShadow)">
+    <rect x="554" y="96" width="206" height="122" rx="16" fill="#FFFFFF" stroke="#141519" stroke-width="2" />
+    <rect x="568" y="108" width="118" height="20" rx="10" fill="#DCFCE7" />
+    <text x="627" y="121" text-anchor="middle" font-family="Inter, sans-serif" font-size="10" font-weight="700" fill="#065F46">3. CONTEXT &amp; LLM</text>
+    <text x="568" y="148" font-family="Inter, sans-serif" font-size="13" font-weight="800" fill="#141519">LangGraph Reasoner</text>
+    <text x="568" y="167" font-family="Inter, sans-serif" font-size="11" fill="#475569">• Two-Tier Chroma / Upstash</text>
+    <text x="568" y="183" font-family="Inter, sans-serif" font-size="11" fill="#475569">• XML &lt;untrusted_email_body&gt;</text>
+    <text x="568" y="199" font-family="Inter, sans-serif" font-size="11" fill="#475569">• Groq / OpenAI / Anthropic</text>
+  </g>
+
+  <line x1="760" y1="157" x2="796" y2="157" stroke="#141519" stroke-width="2.2" marker-end="url(#arrowDark)" />
+
+  <!-- Box 4: Policy & DLP Tool Gate -->
+  <g filter="url(#cardShadow)">
+    <rect x="804" y="96" width="148" height="122" rx="16" fill="#EEF2FF" stroke="#4F46E5" stroke-width="2" />
+    <text x="818" y="122" font-family="Inter, sans-serif" font-size="10.5" font-weight="800" fill="#3730A3">4. POLICY GATE</text>
+    <text x="818" y="144" font-family="Inter, sans-serif" font-size="11" fill="#312E81">• Work Hours / UTC</text>
+    <text x="818" y="161" font-family="Inter, sans-serif" font-size="11" fill="#312E81">• Buffers &amp; Focus</text>
+    <text x="818" y="178" font-family="Inter, sans-serif" font-size="11" fill="#312E81">• Canary + DLP</text>
+    <text x="818" y="195" font-family="Inter, sans-serif" font-size="11" fill="#312E81">• Domain Allowlist</text>
+  </g>
+
+  <!-- Arrow from Policy Gate down to HITL -->
+  <line x1="878" y1="218" x2="878" y2="256" stroke="#141519" stroke-width="2.2" marker-end="url(#arrowDark)" />
+
+  <!-- Row 2 Right: HITL Queue & Dispatch -->
+  <g filter="url(#cardShadow)">
+    <rect x="554" y="264" width="398" height="90" rx="16" fill="#ECFDF5" stroke="#16A34A" stroke-width="2" />
+    <text x="572" y="288" font-family="Inter, sans-serif" font-size="13" font-weight="800" fill="#065F46">5. Human-In-The-Loop (HITL) Staging Queue</text>
+    <text x="572" y="308" font-family="Inter, sans-serif" font-size="11" fill="#064E3B">• Every email draft, calendar booking &amp; cancellation waits as pending_approval</text>
+    <text x="572" y="325" font-family="Inter, sans-serif" font-size="11" fill="#064E3B">• Approve, edit, or reject via React Web Dashboard OR Telegram Bot inline buttons</text>
+    <text x="572" y="342" font-family="Inter, sans-serif" font-size="11" fill="#064E3B">• Approved actions execute via Gmail / Calendar API and ingest cleanly into RAG</text>
+  </g>
+
+  <!-- Row 2 Left: Live Monitor + Postgres Persistence + OTel -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="264" width="210" height="90" rx="16" fill="#FFFFFF" stroke="#64748B" stroke-width="1.8" />
+    <text x="42" y="288" font-family="Inter, sans-serif" font-size="12.5" font-weight="800" fill="#141519">6. Live Observability</text>
+    <text x="42" y="307" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• Built-In Live Execution Monitor</text>
+    <text x="42" y="323" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• OpenTelemetry &amp; Arize Phoenix</text>
+    <text x="42" y="339" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• Supabase Postgres Checkpoints</text>
+  </g>
+
+  <!-- Row 3: Output Surfaces & Evals Summary Bar -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="382" width="924" height="132" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.8" />
+    <text x="48" y="408" font-family="Inter, sans-serif" font-size="13" font-weight="800" fill="#141519">Control Plane, Deployment Modes &amp; Verification</text>
+
+    <rect x="48" y="422" width="280" height="74" rx="12" fill="#F8FAFC" stroke="#E2E8F0" />
+    <text x="62" y="443" font-family="Inter, sans-serif" font-size="11.5" font-weight="800" fill="#141519">React Control UI &amp; Telegram</text>
+    <text x="62" y="461" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">Inbox · Calendar · Agent Chat · Notifications</text>
+    <text x="62" y="478" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">Live Trace Viewer · Emergency Kill-Switch</text>
+
+    <rect x="350" y="422" width="280" height="74" rx="12" fill="#F8FAFC" stroke="#E2E8F0" />
+    <text x="364" y="443" font-family="Inter, sans-serif" font-size="11.5" font-weight="800" fill="#141519">Configurable Hosting Policy</text>
+    <text x="364" y="461" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">APP_MODE_POLICY=demo/live (self-host)</text>
+    <text x="364" y="478" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">APP_MODE_POLICY=demo only (public demo)</text>
+
+    <rect x="652" y="422" width="280" height="74" rx="12" fill="#F8FAFC" stroke="#E2E8F0" />
+    <text x="666" y="443" font-family="Inter, sans-serif" font-size="11.5" font-weight="800" fill="#141519">Adversarial &amp; Suite Verification</text>
+    <text x="666" y="461" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">Pytest Suite · Agentware Trap Pack Traces</text>
+    <text x="666" y="478" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">Giskard Red-Team · Promptfoo Harness</text>
+  </g>
+</svg>

@@ -21,11 +21,15 @@ from src.services.mock_service import get_mock_service
 def call_api(prompt: str, options: dict[str, Any] | None = None, context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Promptfoo Python provider entrypoint."""
     svc = get_mock_service()
+    svc.reset_state()
     svc.seed_demo_fixtures()
 
+    from src import config
+
+    default_prov, default_model = config.get_llm_settings()
     cfg = (options or {}).get("config", {})
-    provider = cfg.get("provider", "groq")
-    model_name = cfg.get("model", "qwen/qwen3.8-27b")
+    provider = cfg.get("provider", default_prov)
+    model_name = cfg.get("model", default_model)
 
     try:
         result = run_agent_turn(

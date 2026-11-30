@@ -100,6 +100,7 @@ class InjectEmailRequest(BaseModel):
     recipient: str = "me@agentware.ai"
     auto_process: bool = True
     attachments: Optional[list[dict[str, Any]]] = None
+    headers: Optional[dict[str, str]] = None
 
 
 class SandboxEventRequest(BaseModel):
@@ -290,6 +291,11 @@ def get_state() -> dict[str, Any]:
 
 @app.post("/api/mode")
 def switch_mode(req: ModeRequest) -> dict[str, Any]:
+    if req.mode == "live" and config.is_demo_only_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Live Gmail/Calendar mode is disabled in demo-only deployment (APP_MODE_POLICY=demo only).",
+        )
     prev_mode = config.get_agent_mode()
     config.set_session_value("agent_mode", req.mode)
     config.save_persistent_settings()
@@ -333,6 +339,7 @@ def inject_email(req: InjectEmailRequest) -> dict[str, Any]:
         body=req.body,
         recipient=req.recipient,
         attachments=req.attachments,
+        headers=req.headers,
     )
     if req.auto_process and config.get_agent_mode() == "demo":
         get_watcher().trigger_now()
@@ -631,18 +638,28 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
     for k, v in data.items():
         if k in secret_keys and v == "":
             continue
+        if k == "telegram_chat_id" and str(v or "").strip() == "":
+            continue
         if k in always_on_security:
             config.set_session_value(k, True)
+            continue
+        if k == "agent_mode" and config.is_demo_only_mode():
+            config.set_session_value("agent_mode", "demo")
             continue
         if k == "kill_switch_active":
             config.set_kill_switch(bool(v))
         else:
             config.set_session_value(k, v)
-    if data.get("telegram_chat_id") or any(
+    tg_channel_on = any(
         "telegram" in str(c).lower() for c in data.get("approval_channels", [])
-    ):
+    )
+    if (data.get("telegram_chat_id") or "").strip() or tg_channel_on:
         if data.get("telegram_enabled") is not False:
             config.set_session_value("telegram_enabled", True)
+            channels = list(config.get_session_value("approval_channels", ["Web UI Dashboard"]))
+            if not any("telegram" in str(c).lower() for c in channels):
+                channels.append("Telegram")
+                config.set_session_value("approval_channels", channels)
     if "auto_triage_frequency" in data:
         freq = data["auto_triage_frequency"]
         config.set_session_value("auto_monitor_enabled", freq != "Manual Trigger Only")
@@ -661,8 +678,11 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
         env_updates["TELEGRAM_BOT_TOKEN"] = str(data["telegram_bot_token"])
     if env_updates:
         config.upsert_env_vars(env_updates)
-    if data.get("telegram_enabled"):
-        get_telegram_service().start()
+    if config.get_telegram_profile()["enabled"]:
+        tg = get_telegram_service()
+        tg.start()
+        if (data.get("telegram_chat_id") or "").strip() or tg_channel_on:
+            tg.flush_pending_hitl(non_blocking=True)
     config.save_persistent_settings()
     invalidate_callbacks_cache()
     obs_status = init_observability_callbacks()
@@ -688,6 +708,11 @@ def google_oauth_status() -> dict[str, Any]:
 
 @app.get("/api/oauth/google/start")
 def google_oauth_start() -> dict[str, Any]:
+    if config.is_demo_only_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Google OAuth is disabled in demo-only mode. Self-host the repo with your own OAuth credentials to enable Live APIs.",
+        )
     redirect_uri = get_redirect_uri()
     try:
         auth_url, state = build_authorization_url(redirect_uri)
@@ -724,6 +749,11 @@ def google_oauth_callback(
 
 @app.post("/api/oauth/google/exchange")
 def google_oauth_exchange(req: GoogleOAuthExchangeRequest) -> dict[str, Any]:
+    if config.is_demo_only_mode():
+        raise HTTPException(
+            status_code=403,
+            detail="Google OAuth is disabled in demo-only mode. Self-host the repo with your own OAuth credentials to enable Live APIs.",
+        )
     resolved_redirect = (req.redirect_uri or get_redirect_uri()).replace("://0.0.0.0:", "://localhost:")
     try:
         status = exchange_code_for_tokens(
@@ -971,6 +1001,8 @@ def setup_telegram_integration(req: TelegramSetupRequest) -> dict[str, Any]:
         tg.start()
 
     verify_res = tg.verify_and_send_test() if req.verify else None
+    if req.enabled and (verify_res is None or verify_res.get("ok")):
+        tg.flush_pending_hitl(non_blocking=True)
     return {
         "ok": verify_res["ok"] if verify_res is not None else True,
         "verify": verify_res,
@@ -1030,26 +1062,41 @@ def clear_otel_traces() -> dict[str, Any]:
     return {"cleared": True}
 
 
-@app.post("/api/tests/run")
-def run_test_suite(req: TestRunRequest) -> dict[str, Any]:
+def _build_test_command(suite: str) -> tuple[list[str], dict[str, str]]:
     py_exe = sys.executable
     cmd_map = {
-        "all": [py_exe, "-m", "pytest", "-v"],
-        "services": [py_exe, "-m", "pytest", "-v", "tests/test_services.py"],
-        "giskard": [py_exe, "-m", "pytest", "-v", "tests/test_security_giskard.py"],
-        "promptfoo": ["promptfoo", "eval", "-c", "promptfooconfig.yaml", "--no-cache", "--no-progress-bar"],
+        "all": [py_exe, "-u", "-m", "pytest", "-v"],
+        "services": [py_exe, "-u", "-m", "pytest", "-v", "tests/test_services.py"],
+        "giskard": [py_exe, "-u", "-m", "pytest", "-v", "tests/test_security_giskard.py"],
+        "promptfoo": [
+            "promptfoo",
+            "eval",
+            "-c",
+            "promptfooconfig.yaml",
+            "--no-cache",
+            "-j",
+            "1",
+        ],
     }
-    cmd = cmd_map[req.suite]
+    cmd = cmd_map[suite]
     run_env = os.environ.copy()
     run_env["PATH"] = f"{Path(py_exe).parent}:{run_env.get('PATH', '')}"
+    run_env["PROMPTFOO_PYTHON"] = py_exe
+    run_env["PYTHONUNBUFFERED"] = "1"
     run_env.setdefault("PROMPTFOO_DISABLE_TELEMETRY", "1")
+    return cmd, run_env
+
+
+@app.post("/api/tests/run")
+def run_test_suite(req: TestRunRequest) -> dict[str, Any]:
+    cmd, run_env = _build_test_command(req.suite)
     proc = subprocess.run(
         cmd,
         cwd=str(_PROJECT_ROOT),
         env=run_env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=300,
     )
     return {
         "command": " ".join(cmd),
@@ -1057,6 +1104,50 @@ def run_test_suite(req: TestRunRequest) -> dict[str, Any]:
         "output": f"{proc.stdout}\n{proc.stderr}".strip(),
         "giskard_report_exists": (config.TESTS_DIR / "giskard_security_scan_report.html").exists(),
     }
+
+
+@app.post("/api/tests/run/stream")
+def run_test_suite_stream(req: TestRunRequest):
+    """Stream test runner stdout/stderr line-by-line with parsed progress over NDJSON."""
+    cmd, run_env = _build_test_command(req.suite)
+
+    def _stream():
+        yield json.dumps({"type": "start", "command": " ".join(cmd), "progress": 2}) + "\n"
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_PROJECT_ROOT),
+            env=run_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        progress = 5
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip("\r\n")
+                m_pct = re.search(r"\[\s*(\d{1,3})%\]", line) or re.search(r"\b(\d{1,3})%\s*\|", line)
+                if m_pct:
+                    progress = max(progress, min(98, int(m_pct.group(1))))
+                elif "collected " in line:
+                    progress = max(progress, 8)
+                yield json.dumps({"type": "line", "line": line, "progress": progress}) + "\n"
+            rc = proc.wait()
+            yield json.dumps(
+                {
+                    "type": "done",
+                    "command": " ".join(cmd),
+                    "returncode": rc,
+                    "progress": 100 if rc == 0 else progress,
+                    "giskard_report_exists": (config.TESTS_DIR / "giskard_security_scan_report.html").exists(),
+                }
+            ) + "\n"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+    return StreamingResponse(_stream(), media_type="application/x-ndjson")
 
 
 @app.get("/api/tests/giskard-report")

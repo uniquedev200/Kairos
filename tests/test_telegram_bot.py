@@ -265,3 +265,47 @@ def test_full_workspace_reset_executes_in_order(monkeypatch):
     # Strict invariant: 4-day Google Calendar wipe MUST happen BEFORE OAuth revocation!
     assert call_order.index("clear_calendar:4") < call_order.index("disconnect_oauth")
     assert "clear_rag" in call_order
+
+
+def test_telegram_late_setup_after_skip_stays_enabled_and_flushes(monkeypatch):
+    from fastapi.testclient import TestClient
+    from src import config
+    from src.server import app
+    from src.services.telegram_bot import get_telegram_service
+
+    client = TestClient(app)
+    tg = get_telegram_service()
+    orig_runtime = dict(config._RUNTIME_SETTINGS)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TEST_TOKEN")
+
+    try:
+        # 1. Simulate reset / skip onboarding leaving telegram_enabled=False
+        client.post(
+            "/api/integrations/messaging/preferences",
+            json={"telegram_enabled": False, "messaging_onboarding_done": True, "skipped": True},
+        )
+        assert config.get_telegram_profile()["enabled"] is False
+
+        # 2. Configure Telegram later with chat_id -> stays enabled & adds Telegram channel
+        res_setup = client.post(
+            "/api/integrations/telegram/setup",
+            json={"chat_id": "999888777", "first_name": "Alex", "last_name": "Doe", "enabled": True, "verify": False},
+        )
+        assert res_setup.status_code == 200
+        prof = config.get_telegram_profile()
+        assert prof["enabled"] is True
+        assert prof["chat_id"] == "999888777"
+        assert "Telegram" in config.get_session_value("approval_channels", [])
+
+        # 3. Saving SettingsView with empty telegram_chat_id must NOT wipe saved chat_id or disable Telegram
+        res_save = client.post(
+            "/api/settings",
+            json={"agent_mode": "demo", "telegram_chat_id": "", "approval_channels": ["Web UI Dashboard", "Telegram"]},
+        )
+        assert res_save.status_code == 200
+        assert config.get_telegram_profile()["chat_id"] == "999888777"
+        assert config.get_telegram_profile()["enabled"] is True
+    finally:
+        config._RUNTIME_SETTINGS.clear()
+        config._RUNTIME_SETTINGS.update(orig_runtime)
+        tg._notified_action_ids.clear()
