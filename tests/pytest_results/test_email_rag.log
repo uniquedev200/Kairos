@@ -45,4 +45,4 @@ tests/test_email_rag.py::test_anti_poisoning
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_email_rag.xml -
-======================= 6 passed, 641 warnings in 2.16s ========================
+======================= 6 passed, 641 warnings in 2.11s ========================

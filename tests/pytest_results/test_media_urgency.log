@@ -52,4 +52,4 @@ tests/test_media_urgency.py::test_read_email_attachments_tool_and_monitor_media_
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_media_urgency.xml -
-======================= 13 passed, 641 warnings in 8.23s =======================
+======================= 13 passed, 641 warnings in 6.33s =======================

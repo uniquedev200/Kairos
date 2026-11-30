@@ -73,4 +73,4 @@ tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
 - generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_services.xml -
-====================== 34 passed, 641 warnings in 16.07s =======================
+======================= 34 passed, 641 warnings in 8.73s =======================
