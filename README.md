@@ -68,7 +68,7 @@ Kairos includes full-stack runtime observability built directly into the agent g
   - Durable **Idempotency Ledger** (`PostgresIdempotencyLedger` / SQLite fallback) preventing duplicate email reprocessing across restarts.
 - **OpenTelemetry & Trace Export (`src/monitoring/otel.py` & `observers.py`)**:
   - Captures OpenTelemetry spans via `InMemorySpanExporter`, displayed live in the dashboard's **Telemetry** tab and exportable to structured JSON under `traces/`.
-  - Native one-click integration with **Arize Phoenix** (`PHOENIX_PORT`), plus optional telemetry hooks for **Langfuse** and **LangSmith**.
+  - Native OTLP exporter (`gRPC` / `HTTP/protobuf`) and telemetry integrations for **Langfuse** and **LangSmith**.
 
 ---
 

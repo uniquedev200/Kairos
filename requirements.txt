@@ -11,11 +11,6 @@ annotated-doc==0.0.7
 annotated-types==0.8.0
 anthropic==1.17.0
 anyio==4.16.0
-arize-phoenix==22.1.0
-arize-phoenix-client==3.8.0
-arize-phoenix-evals==3.10.0
-arize-phoenix-otel==0.17.3
-arize-phoenix-sqlean==0.2.2
 asgiref==3.13.0
 asttokens==3.0.2
 attrs==26.1.0

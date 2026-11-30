@@ -351,10 +351,10 @@ function MemoryElephantSvg() {
   );
 }
 
-/** 8. Drawn Cartoon Astronomer inspecting OTel spans, Phoenix & Giskard */
+/** 8. Drawn Cartoon Astronomer inspecting OTel spans, Langfuse & Giskard */
 function TelemetryAstroSvg() {
   return (
-    <svg viewBox="0 0 280 136" className="w-full h-32" aria-label="Cartoon Astronomer peering through telescope at OTel, Phoenix, and Giskard">
+    <svg viewBox="0 0 280 136" className="w-full h-32" aria-label="Cartoon Astronomer peering through telescope at OTel, Langfuse, and Giskard">
       <g stroke="#141519" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
         {/* Cute explorer character */}
         <path d="M40 122 C38 92, 50 78, 70 78 C90 78, 102 92, 100 122 Z" fill="#FDBA74" />
@@ -373,7 +373,7 @@ function TelemetryAstroSvg() {
         <rect x="184" y="20" width="64" height="22" rx="11" fill="#FFFFFF" />
         <text x="216" y="34" textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#141519" stroke="none">OTel</text>
         <rect x="196" y="52" width="68" height="22" rx="11" fill="#ECFDF5" />
-        <text x="230" y="66" textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#065F46" stroke="none">Phoenix</text>
+        <text x="230" y="66" textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#065F46" stroke="none">Langfuse</text>
         <rect x="182" y="86" width="70" height="22" rx="11" fill="#EEF2FF" />
         <text x="217" y="100" textAnchor="middle" fontSize="8.5" fontWeight="800" fill="#3730A3" stroke="none">Giskard</text>
       </g>
@@ -614,7 +614,7 @@ export function ArchitectureSubPage({ onBack, onEnterDashboard }) {
     {
       icon: Radio,
       title: "Observability & Evals",
-      desc: "OpenTelemetry W3C spans, Arize Phoenix UI (localhost:6006), Langfuse & LangSmith hooks, plus Giskard & Promptfoo.",
+      desc: "OpenTelemetry W3C spans, Langfuse & LangSmith hooks, plus Giskard & Promptfoo.",
       bg: "bg-[#FED7AA]",
       Art: TelemetryAstroSvg,
     },

@@ -69,7 +69,6 @@ TELEGRAM_FIRST_NAME: str = os.getenv("TELEGRAM_FIRST_NAME", "")
 TELEGRAM_LAST_NAME: str = os.getenv("TELEGRAM_LAST_NAME", "")
 
 # Observability
-PHOENIX_PORT: int = int(os.getenv("PHOENIX_PORT", "6006"))
 LANGFUSE_PUBLIC_KEY: str = os.getenv("LANGFUSE_PUBLIC_KEY", "")
 LANGFUSE_SECRET_KEY: str = os.getenv("LANGFUSE_SECRET_KEY", "")
 LANGFUSE_HOST: str = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
@@ -293,7 +292,6 @@ def get_all_runtime_settings() -> dict[str, Any]:
         "dlp_redaction_enabled": True,
         "max_reasoning_steps": int(get_session_value("max_reasoning_steps", MAX_AGENT_STEPS)),
         # 7. Observability & Telemetry Integration
-        "phoenix_enabled": bool(get_session_value("phoenix_enabled", True)),
         "langfuse_enabled": bool(get_session_value("langfuse_enabled", False)),
         "langfuse_host": str(get_session_value("langfuse_host", LANGFUSE_HOST)),
         "langsmith_enabled": bool(get_session_value("langsmith_enabled", False)),

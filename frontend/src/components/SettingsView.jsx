@@ -182,7 +182,6 @@ export default function SettingsView({
   const [maxSteps, setMaxSteps] = useState(s.max_reasoning_steps ?? 8);
 
   // 7. Observability & Telemetry
-  const [phoenixOn, setPhoenixOn] = useState(s.phoenix_enabled ?? true);
   const [langfuseOn, setLangfuseOn] = useState(s.langfuse_enabled ?? false);
   const [langfusePub, setLangfusePub] = useState("");
   const [langfuseSec, setLangfuseSec] = useState("");
@@ -250,7 +249,6 @@ export default function SettingsView({
       sliding_window_turns: Number(slidingWindowTurns),
       rag_sync_contacts: ragSelectedContacts,
       max_reasoning_steps: Number(maxSteps),
-      phoenix_enabled: phoenixOn,
       langfuse_enabled: langfuseOn,
       ...(langfusePub ? { langfuse_public_key: langfusePub } : {}),
       ...(langfuseSec ? { langfuse_secret_key: langfuseSec } : {}),
@@ -1028,45 +1026,8 @@ export default function SettingsView({
           <h3 className="text-[16px] font-bold text-[#141519]">
             7. Observability & Telemetry Integration
           </h3>
-          <div className="flex flex-wrap items-center gap-2">
-            <span
-              className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${
-                stateData?.phoenix?.running
-                  ? "bg-[#ECFDF5] text-[#065F46]"
-                  : "bg-[#F4F5F7] text-[#6B7280]"
-              }`}
-            >
-              Phoenix: {stateData?.phoenix?.running ? "Paired & Streaming" : "Not Launched"}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const res = await api.launchPhoenix();
-                  setPhoenixOn(true);
-                  if (onRefresh) await onRefresh();
-                  setNotice(
-                    res?.started
-                      ? `Arize Phoenix paired & streaming at ${res.url}`
-                      : `Arize Phoenix launch issue: ${res?.phoenix?.error || "unavailable"}`
-                  );
-                } catch (err) {
-                  setNotice(`Arize Phoenix error: ${err.message || err}`);
-                }
-              }}
-              className="px-3 py-1 rounded-full bg-[#141519] text-white text-[11px] font-semibold cursor-pointer"
-            >
-              Pair &amp; Launch Phoenix
-            </button>
-          </div>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <ToggleRow
-            label="Arize Phoenix In-Process Tracing"
-            hint="Launches local tracing UI at http://localhost:6006."
-            checked={phoenixOn}
-            onChange={setPhoenixOn}
-          />
           <ToggleRow
             label="Langfuse Tracing"
             hint="Synchronizes LangChain/LangGraph callbacks to Langfuse."

@@ -1,4 +1,4 @@
-"""Multi-backend observability: OpenTelemetry, Arize Phoenix, Langfuse, and LangSmith."""
+"""Multi-backend observability: OpenTelemetry, Langfuse, and LangSmith."""
 
 from src.monitoring.observers import (
     flush_observability_callbacks,
@@ -15,7 +15,6 @@ from src.monitoring.otel import (
     init_otel_tracer,
     sync_otlp_exporter,
 )
-from src.monitoring.phoenix_setup import init_phoenix
 
 __all__ = [
     "init_otel_tracer",
@@ -26,7 +25,6 @@ __all__ = [
     "sync_otlp_exporter",
     "force_flush_otel",
     "get_otlp_status",
-    "init_phoenix",
     "init_observability_callbacks",
     "get_langchain_callbacks",
     "flush_observability_callbacks",

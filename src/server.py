@@ -37,7 +37,6 @@ from src.monitoring.otel import (
     init_otel_tracer,
     sync_otlp_exporter,
 )
-from src.monitoring.phoenix_setup import get_phoenix_status, init_phoenix
 from src.services.google_live import get_google_live_service
 from src.services.google_oauth import (
     build_authorization_url,
@@ -61,8 +60,6 @@ async def lifespan(app: FastAPI):
     init_otel_tracer()
     sync_otlp_exporter()
     init_observability_callbacks()
-    if config.get_session_value("phoenix_enabled", True) and not config._running_under_pytest():
-        init_phoenix()
     watcher = get_watcher()
     watcher.start()
     tg = get_telegram_service()
@@ -203,7 +200,6 @@ class SettingsUpdateRequest(BaseModel):
     dlp_redaction_enabled: Optional[bool] = None
     max_reasoning_steps: Optional[int] = None
     # 7. Observability & Telemetry
-    phoenix_enabled: Optional[bool] = None
     langfuse_enabled: Optional[bool] = None
     langfuse_public_key: Optional[str] = None
     langfuse_secret_key: Optional[str] = None
@@ -284,8 +280,6 @@ def get_state() -> dict[str, Any]:
         "google_oauth": get_oauth_status(),
         "postgres_sync": get_postgres_sync_status(),
         "otel_spans": get_exported_spans()[-60:],
-        "phoenix_url": f"http://localhost:{config.PHOENIX_PORT}",
-        "phoenix": get_phoenix_status(),
         "observability": {
             "langfuse_enabled": bool(obs_status.get("langfuse_enabled")),
             "langsmith_enabled": bool(obs_status.get("langsmith_enabled")),
@@ -724,11 +718,8 @@ def update_settings(req: SettingsUpdateRequest) -> dict[str, Any]:
     otlp_status = sync_otlp_exporter()
     invalidate_callbacks_cache()
     obs_status = init_observability_callbacks()
-    if data.get("phoenix_enabled") and not config._running_under_pytest():
-        init_phoenix()
     return {
         "settings": config.get_all_runtime_settings(),
-        "phoenix": get_phoenix_status(),
         "observability": {
             "langfuse_enabled": bool(obs_status.get("langfuse_enabled")),
             "langsmith_enabled": bool(obs_status.get("langsmith_enabled")),
@@ -1076,17 +1067,6 @@ def update_messaging_preferences(req: MessagingPreferencesRequest) -> dict[str, 
         "skipped": req.skipped,
         "messaging": get_messaging_status(),
         "settings": config.get_all_runtime_settings(),
-    }
-
-
-@app.post("/api/telemetry/phoenix/launch")
-def launch_phoenix() -> dict[str, Any]:
-    provider = init_phoenix()
-    status = get_phoenix_status()
-    return {
-        "started": provider is not None,
-        "url": status["url"],
-        "phoenix": status,
     }
 
 

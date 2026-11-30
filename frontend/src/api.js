@@ -135,7 +135,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  launchPhoenix: () => request("/api/telemetry/phoenix/launch", { method: "POST" }),
   exportTraces: () => request("/api/telemetry/export", { method: "POST" }),
   clearTraces: () => request("/api/telemetry/clear", { method: "POST" }),
   runTests: (suite) =>

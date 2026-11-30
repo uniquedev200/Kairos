@@ -29,7 +29,7 @@ const PAGE_TITLES = {
   scheduled: "Scheduled Calendar",
   security: "Security & Prompt Guard",
   monitor: "Live Execution Monitor",
-  telemetry: "OpenTelemetry & Phoenix",
+  telemetry: "OpenTelemetry & Tracing",
   tests: "Tests & Evals",
   settings: "Settings & Governance",
 };
@@ -519,7 +519,6 @@ export default function App() {
         {activeTab === "telemetry" && (
           <TelemetryView
             stateData={stateData}
-            onLaunchPhoenix={api.launchPhoenix}
             onExportTraces={api.exportTraces}
             onClearTraces={async () => {
               await api.clearTraces();

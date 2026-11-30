@@ -6,8 +6,6 @@ import {
   CheckCircle2,
   Database,
   Download,
-  ExternalLink,
-  Flame,
   Play,
   ShieldAlert,
   Trash2,
@@ -288,38 +286,20 @@ export function ScheduledView({ stateData, onRefresh }) {
   return <CalendarView stateData={stateData} onRefresh={onRefresh} />;
 }
 
-export function TelemetryView({ stateData, onLaunchPhoenix, onExportTraces, onClearTraces }) {
+export function TelemetryView({ stateData, onExportTraces, onClearTraces }) {
   const [notice, setNotice] = useState("");
   const spans = stateData?.otel_spans || [];
-  const phoenixUrl = stateData?.phoenix_url || "http://localhost:6006";
 
   return (
     <section className="bg-white rounded-[26px] border border-[#ECEEF2] p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-[19px] font-bold">OpenTelemetry & Arize Phoenix Inspector</h2>
+          <h2 className="text-[19px] font-bold">OpenTelemetry Span Inspector</h2>
           <p className="text-xs text-[#6B7280]">
-            In-memory OTel spans ({spans.length}) + Arize Phoenix UI + JSON artifact export.
+            In-memory OTel spans ({spans.length}) + OTLP / Langfuse / LangSmith sync + JSON artifact export.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            onClick={async () => {
-              const r = await onLaunchPhoenix();
-              setNotice(r.started ? `Phoenix running at ${r.url}` : "Phoenix unavailable; OTel active.");
-            }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white border border-[#E5E7EB] text-xs font-semibold cursor-pointer"
-          >
-            <Flame className="w-3.5 h-3.5 text-[#EA580C]" /> Launch Phoenix
-          </button>
-          <a
-            href={phoenixUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-white border border-[#E5E7EB] text-xs font-semibold"
-          >
-            Open Phoenix <ExternalLink className="w-3.5 h-3.5" />
-          </a>
           <button
             onClick={async () => {
               const r = await onExportTraces();

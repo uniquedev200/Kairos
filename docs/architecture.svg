@@ -101,7 +101,7 @@
     <rect x="28" y="264" width="210" height="90" rx="16" fill="#FFFFFF" stroke="#64748B" stroke-width="1.8" />
     <text x="42" y="288" font-family="Inter, sans-serif" font-size="12.5" font-weight="800" fill="#141519">6. Live Observability</text>
     <text x="42" y="307" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• Built-In Live Execution Monitor</text>
-    <text x="42" y="323" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• OpenTelemetry &amp; Arize Phoenix</text>
+    <text x="42" y="323" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• OpenTelemetry &amp; Langfuse</text>
     <text x="42" y="339" font-family="Inter, sans-serif" font-size="10.5" fill="#475569">• Supabase Postgres Checkpoints</text>
   </g>
 

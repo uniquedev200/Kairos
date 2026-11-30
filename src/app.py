@@ -21,7 +21,6 @@ from src.agent.graph import run_agent_turn
 from src.agent.persistence import PostgresIdempotencyLedger, get_checkpointer
 from src.monitoring.observers import init_observability_callbacks
 from src.monitoring.otel import clear_spans, export_traces_to_json, get_exported_spans, init_otel_tracer
-from src.monitoring.phoenix_setup import init_phoenix
 from src.services.mock_service import get_active_service, get_mock_service
 
 st.set_page_config(
@@ -58,7 +57,6 @@ def _init_session_state() -> None:
         "all_trace_events": [],
         "all_security_alerts": [],
         "editing_action_id": None,
-        "phoenix_started": False,
         "test_output": "",
     }
     for k, v in defaults.items():
@@ -704,30 +702,18 @@ def _tab_live_monitor() -> None:
             st.caption("No triaged email IDs recorded yet.")
 
 
-def _tab_otel_phoenix() -> None:
-    st.markdown("### 📡 OpenTelemetry & Arize Phoenix Inspector")
-    c1, c2, c3 = st.columns(3)
+def _tab_otel_telemetry() -> None:
+    st.markdown("### 📡 OpenTelemetry Trace Inspector")
+    c1, c2 = st.columns(2)
     with c1:
-        if st.button("🔥 Launch / Connect Arize Phoenix", use_container_width=True):
-            prov = init_phoenix()
-            if prov is not None:
-                st.session_state["phoenix_started"] = True
-                st.success(f"Arize Phoenix running at http://localhost:{config.PHOENIX_PORT}")
-            else:
-                st.warning("Phoenix could not bind port or is unavailable in this environment; In-Memory OTel remains active.")
-    with c2:
         if st.button("💾 Export Trace Artifact", type="primary", use_container_width=True):
             out = export_traces_to_json()
             st.success(f"Exported OpenTelemetry JSON to `{out}`")
-    with c3:
+    with c2:
         if st.button("🧹 Clear In-Memory Spans", use_container_width=True):
             clear_spans()
             st.toast("Cleared OTel in-memory spans.", icon="🧹")
             st.rerun()
-
-    st.markdown(
-        f"🔗 **Phoenix Local UI:** [http://localhost:{config.PHOENIX_PORT}](http://localhost:{config.PHOENIX_PORT})"
-    )
 
     spans = get_exported_spans()
     st.caption(f"Captured In-Memory OTel Spans: **{len(spans)}**")
@@ -891,7 +877,7 @@ def main() -> None:
             "📬 Sandbox Workspace",
             "🚦 HITL Approvals Queue",
             "🔬 Live Monitor",
-            "📡 OpenTelemetry & Phoenix Inspector",
+            "📡 OpenTelemetry Inspector",
             "🧪 Test Suite Runner",
             "⚙️ Settings & Policies",
         ]
@@ -905,7 +891,7 @@ def main() -> None:
     with tabs[3]:
         _tab_live_monitor()
     with tabs[4]:
-        _tab_otel_phoenix()
+        _tab_otel_telemetry()
     with tabs[5]:
         _tab_test_runner()
     with tabs[6]:
