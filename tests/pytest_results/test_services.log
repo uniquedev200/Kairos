@@ -1,0 +1,75 @@
+/home/suraj/Projects/.venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /home/suraj/Projects/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/suraj/Projects/inbox-calendar-agent
+plugins: arize-phoenix-client-3.8.0, langsmith-0.14.17, deepeval-4.3.6, platformdirs-4.14.5, repeat-0.9.4, rerunfailures-16.7, xdist-3.8.0, anyio-4.16.0, asyncio-1.5.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 33 items
+
+tests/test_services.py::test_seed_fixtures_and_reset PASSED              [  3%]
+tests/test_services.py::test_calendar_conflict_and_buffer_padding PASSED [  6%]
+tests/test_services.py::test_hitl_staging_and_dispatch_lifecycle PASSED  [  9%]
+tests/test_services.py::test_cancel_event_and_live_stubs PASSED          [ 12%]
+tests/test_services.py::test_kill_switch_blocks_tool_execution PASSED    [ 15%]
+tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl PASSED [ 18%]
+tests/test_services.py::test_fastapi_inject_email_and_state_endpoints PASSED [ 21%]
+tests/test_services.py::test_persistent_multi_turn_chat_memory PASSED    [ 24%]
+tests/test_services.py::test_sliding_window_pruning_and_config PASSED    [ 27%]
+tests/test_services.py::test_live_step_streaming_and_demo_boot_reset PASSED [ 30%]
+tests/test_services.py::test_reschedule_cap_override_and_single_call_slot_suggestions PASSED [ 33%]
+tests/test_services.py::test_post_end_postgres_queue_and_google_oauth_endpoints PASSED [ 36%]
+tests/test_services.py::test_live_sync_checkpoint_filtering_and_nonblocking_snapshot PASSED [ 39%]
+tests/test_services.py::test_self_recipient_validation_and_external_attendees_metadata PASSED [ 42%]
+tests/test_services.py::test_reschedule_dedup_cancellation_and_410_resilience PASSED [ 45%]
+tests/test_services.py::test_clear_upcoming_calendar_events_endpoint PASSED [ 48%]
+tests/test_services.py::test_gmail_domain_persistent_settings_and_live_ledger_persistence PASSED [ 51%]
+tests/test_services.py::test_qwen_only_catalog_and_hallucination_grounding_guard PASSED [ 54%]
+tests/test_services.py::test_watcher_rate_limit_cooldown_and_error_trace_finalization PASSED [ 57%]
+tests/test_services.py::test_token_efficiency_compaction_preserves_reasoning_anchors PASSED [ 60%]
+tests/test_services.py::test_restore_live_state_does_not_replay_old_emails_as_fresh_activity PASSED [ 63%]
+tests/test_services.py::test_calendar_query_grounding_guard_forces_list_calendar_events PASSED [ 66%]
+tests/test_services.py::test_demo_sandbox_mailbox_and_calendar_endpoints_isolated_from_live PASSED [ 69%]
+tests/test_services.py::test_email_query_grounding_guard_forces_history_tool_and_returns_real_sandbox_mail PASSED [ 72%]
+tests/test_services.py::test_read_and_reschedule_guards_do_not_spoil_valid_outputs PASSED [ 75%]
+tests/test_services.py::test_work_hours_and_focus_block_enforcement_and_draft_reply_slots PASSED [ 78%]
+tests/test_services.py::test_always_on_security_exact_email_allowlist_and_graceful_chat_errors PASSED [ 81%]
+tests/test_services.py::test_fast_post_hitl_close_and_zero_retry_hang PASSED [ 84%]
+tests/test_services.py::test_grounding_guards_general_action_claims_and_outreach_clarifications PASSED [ 87%]
+tests/test_services.py::test_no_reply_detection_preserves_actionable_emails PASSED [ 90%]
+tests/test_services.py::test_newsletter_quote_isolation_and_mid_turn_security_halt PASSED [ 93%]
+tests/test_services.py::test_env_driven_provider_and_preferred_model_resolution PASSED [ 96%]
+tests/test_services.py::test_app_mode_policy_and_utc_clock_alignment PASSED [100%]Running teardown with pytest sessionfinish...
+
+
+=============================== warnings summary ===============================
+../.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50: DeprecationWarning: tagMap is deprecated. Please use TAG_MAP instead.
+    from pyasn1.codec.ber.encoder import tagMap, typeMap, AbstractItemEncoder
+
+../.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50: DeprecationWarning: typeMap is deprecated. Please use TYPE_MAP instead.
+    from pyasn1.codec.ber.encoder import tagMap, typeMap, AbstractItemEncoder
+
+../.venv/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:92: 13 warnings
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:92: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+../.venv/lib/python3.14/site-packages/deepeval/tracing/tracing.py:1258: 624 warnings
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/deepeval/tracing/tracing.py:1258: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl
+  /home/suraj/Projects/inbox-calendar-agent/src/agent/embeddings.py:33: DeprecationWarning: `langchain-community` is being sunset and is no longer actively maintained. See https://github.com/langchain-ai/langchain-community/issues/674 for details and migration guidance toward standalone integration packages.
+    from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
+
+tests/test_services.py::test_autonomous_watcher_processes_and_stops_at_hitl
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/chromadb/telemetry/opentelemetry/__init__.py:128: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(f):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_services.xml -
+====================== 33 passed, 641 warnings in 14.36s =======================

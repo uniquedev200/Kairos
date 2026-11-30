@@ -1241,7 +1241,7 @@ def build_agent_graph(
                     ("tokens per day" in err_str.lower()) or ("(tpd)" in err_str.lower())
                 )
 
-                max_wait_s = 25.0 if not state.get("current_email") else 5.0
+                max_wait_s = 35.0 if not state.get("current_email") else 5.0
                 if not err_str:
                     pass
                 elif (
@@ -1252,7 +1252,7 @@ def build_agent_graph(
                     and (retry_delay is None or retry_delay <= max_wait_s)
                 ):
                     # Stay pinned to requested model via exact backoff wait for brief mid-turn ITPM spikes
-                    wait_s = min(26.5, max(1.5, (retry_delay or 1.5) + 1.2))
+                    wait_s = min(36.5, max(1.5, (retry_delay or 1.5) + 1.5))
                     time.sleep(wait_s)
                     response = bound_llm.invoke(msg_list, config=invoke_cfg)
                 elif llm is None and fallback_on and is_recoverable:

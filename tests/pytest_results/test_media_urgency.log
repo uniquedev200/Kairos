@@ -1,0 +1,55 @@
+/home/suraj/Projects/.venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+============================= test session starts ==============================
+platform linux -- Python 3.14.10, pytest-9.2.0, pluggy-1.7.0 -- /home/suraj/Projects/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/suraj/Projects/inbox-calendar-agent
+plugins: arize-phoenix-client-3.8.0, langsmith-0.14.17, deepeval-4.3.6, platformdirs-4.14.5, repeat-0.9.4, rerunfailures-16.7, xdist-3.8.0, anyio-4.16.0, asyncio-1.5.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 13 items
+
+tests/test_media_urgency.py::test_extract_txt_docx_pdf_and_png PASSED    [  7%]
+tests/test_media_urgency.py::test_wrap_untrusted_email_only_adds_attachment_tags_when_present PASSED [ 15%]
+tests/test_media_urgency.py::test_zero_latency_plain_email_skips_hydration_and_media_calls PASSED [ 23%]
+tests/test_media_urgency.py::test_urgency_detection_and_hitl_queue_priority_sorting PASSED [ 30%]
+tests/test_media_urgency.py::test_poisoned_attachment_blocked_by_watcher PASSED [ 38%]
+tests/test_media_urgency.py::test_api_inject_with_attachment_and_clear_notifications PASSED [ 46%]
+tests/test_media_urgency.py::test_live_bundle_priority_forwarding_hydration_and_header_filename_detection PASSED [ 53%]
+tests/test_media_urgency.py::test_read_email_attachments_tool_and_monitor_media_span PASSED [ 61%]
+tests/test_media_urgency.py::test_windowed_prompt_guard_catches_deep_injection_and_nsfw_alteration PASSED [ 69%]
+tests/test_media_urgency.py::test_watcher_prunes_read_tools_and_compacts_turn2_after_stage PASSED [ 76%]
+tests/test_media_urgency.py::test_blocks_fabricated_director_email_and_domain_leak PASSED [ 84%]
+tests/test_media_urgency.py::test_summarize_for_principal_redirects_to_sender_reply PASSED [ 92%]
+tests/test_media_urgency.py::test_step1_calendar_discovered_recipient_propagates_to_step2_reschedule PASSED [100%]Running teardown with pytest sessionfinish...
+
+
+=============================== warnings summary ===============================
+../.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50: DeprecationWarning: tagMap is deprecated. Please use TAG_MAP instead.
+    from pyasn1.codec.ber.encoder import tagMap, typeMap, AbstractItemEncoder
+
+../.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/ldap3/utils/asn1.py:50: DeprecationWarning: typeMap is deprecated. Please use TYPE_MAP instead.
+    from pyasn1.codec.ber.encoder import tagMap, typeMap, AbstractItemEncoder
+
+../.venv/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:92: 13 warnings
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/langsmith/_internal/_beta_decorator.py:92: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+../.venv/lib/python3.14/site-packages/deepeval/tracing/tracing.py:1258: 624 warnings
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/deepeval/tracing/tracing.py:1258: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+tests/test_media_urgency.py::test_read_email_attachments_tool_and_monitor_media_span
+  /home/suraj/Projects/inbox-calendar-agent/src/agent/embeddings.py:33: DeprecationWarning: `langchain-community` is being sunset and is no longer actively maintained. See https://github.com/langchain-ai/langchain-community/issues/674 for details and migration guidance toward standalone integration packages.
+    from langchain_community.embeddings.fastembed import FastEmbedEmbeddings
+
+tests/test_media_urgency.py::test_read_email_attachments_tool_and_monitor_media_span
+  /home/suraj/Projects/.venv/lib/python3.14/site-packages/chromadb/telemetry/opentelemetry/__init__.py:128: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(f):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+- generated xml file: /home/suraj/Projects/inbox-calendar-agent/tests/pytest_results/test_media_urgency.xml -
+======================= 13 passed, 641 warnings in 8.23s =======================
